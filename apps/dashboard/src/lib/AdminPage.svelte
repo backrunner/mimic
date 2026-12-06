@@ -13,6 +13,16 @@
     messages = $state<any[]>([]),
     runs = $state<any[]>([]),
     system = $state<any>(null),
+    health = $state<any>(null),
+    soulHistory = $state<any[]>([]),
+    savedSoul = $state(''),
+    feedbackSummary = $state<any>(null),
+    streamState = $state<'idle' | 'connected' | 'reconnecting'>('idle'),
+    atmosphereForm = $state({
+      tone: 'professional',
+      ttlMs: 1800000,
+      reason: '当前正在认真讨论',
+    }),
     error = $state(''),
     notice = $state(''),
     busy = $state(false),
@@ -102,9 +112,13 @@
       const c = await api('config');
       config = c.config;
       revision = c.revision;
-      if (
-        ['models', 'soul', 'qq', 'safety', 'web', 'sandbox'].includes(section)
-      )
+      savedSoul = c.config.soul ?? '';
+      if (section === 'soul') {
+        soulHistory = (await api('soul/history?limit=15')).items;
+        error = '';
+        return;
+      }
+      if (['models', 'qq', 'safety', 'web', 'sandbox'].includes(section))
         return;
       if (section === 'conversations' || section === 'tasks') {
         workspaces = (await api('workspaces')).items;
@@ -113,17 +127,23 @@
       }
       if (section === 'usage') items = (await api('usage?limit=200')).items;
       if (section === 'logs') {
-        const [r, a] = await Promise.all([
+        const [r, a, fb] = await Promise.all([
           api('runs?limit=100'),
           api('logs?limit=100'),
+          api('feedback?limit=100'),
         ]);
         items = r.items;
         auditRows = a.items;
+        feedbackSummary = fb.summary;
       }
       if (section === 'plugins') items = (await api('plugins')).items;
       if (section === 'tasks') items = (await api('tasks')).items;
       if (section === 'stickers') items = (await api('assets')).items;
-      if (section === 'system') system = await api('system');
+      if (section === 'system') {
+        const [s, h] = await Promise.all([api('system'), api('health')]);
+        system = s;
+        health = h;
+      }
       error = '';
     } catch (e) {
       error = (e as Error).message;
@@ -161,6 +181,76 @@
     }, 3000);
     return () => clearInterval(timer);
   });
+  $effect(() => {
+    if (section !== 'logs' || typeof EventSource === 'undefined') {
+      streamState = 'idle';
+      return;
+    }
+    const source = new EventSource('/api/logs/stream');
+    source.addEventListener('ready', () => {
+      streamState = 'connected';
+    });
+    source.addEventListener('run', (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data);
+        items = [entry, ...items.filter((x) => x.key !== entry.key)].slice(
+          0,
+          200,
+        );
+      } catch {}
+    });
+    source.addEventListener('audit', (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data);
+        auditRows = [
+          entry,
+          ...auditRows.filter((x) => x.key !== entry.key),
+        ].slice(0, 200);
+      } catch {}
+    });
+    source.onerror = () => {
+      streamState = 'reconnecting';
+    };
+    return () => {
+      source.close();
+      streamState = 'idle';
+    };
+  });
+  function soulDiffLines(before: string, after: string) {
+    const oldLines = before.split('\n'),
+      newLines = after.split('\n');
+    const out: { kind: 'same' | 'add' | 'del'; text: string }[] = [];
+    const max = Math.max(oldLines.length, newLines.length);
+    for (let i = 0; i < max; i++) {
+      const a = oldLines[i],
+        b = newLines[i];
+      if (a === b) out.push({ kind: 'same', text: a ?? '' });
+      else {
+        if (a !== undefined) out.push({ kind: 'del', text: a });
+        if (b !== undefined) out.push({ kind: 'add', text: b });
+      }
+    }
+    return out;
+  }
+  const feedbackLabels: Record<string, string> = {
+    good: '合适',
+    too_talkative: '多嘴',
+    wrong_target: '对象错了',
+    wrong_tone: '语气不对',
+    false_positive_block: '误拦截',
+  };
+  async function recordFeedback(runId: string, label: string) {
+    if (!selected) return;
+    await action(
+      () =>
+        api('feedback', 'POST', {
+          runId,
+          workspaceId: selected,
+          label,
+        }),
+      `已标注：${feedbackLabels[label] ?? label}`,
+    );
+  }
   async function action(work: () => Promise<unknown>, success = '已保存') {
     busy = true;
     error = '';
@@ -485,6 +575,44 @@
               <p class="muted">不熟悉的内容不装懂，不虚构真人经历。</p>
             </div>
           </div>
+          {#if config.soul !== savedSoul}
+            <h3 style="margin-top:16px">待保存变更预览</h3>
+            <pre style="max-height:180px;overflow:auto">{soulDiffLines(
+                savedSoul,
+                config.soul,
+              )
+                .filter((l) => l.kind !== 'same')
+                .map((l) => `${l.kind === 'add' ? '+' : '-'} ${l.text}`)
+                .join('\n')}</pre>
+          {/if}
+          {#if soulHistory.length}
+            <h3 style="margin-top:16px">历史版本</h3>
+            {#each soulHistory.slice(0, 6) as item}
+              <div class="row">
+                <div class="grow">
+                  <strong>v{item.value.revision}</strong>
+                  <span class="muted"> · {time(item.value.at)}</span>
+                  <p class="muted" style="font-size:12px">
+                    {item.value.soul.slice(0, 60)}
+                  </p>
+                </div>
+                {#if item.value.revision !== revision}
+                  <button
+                    class="secondary tiny"
+                    disabled={busy}
+                    onclick={() =>
+                      action(async () => {
+                        await api('soul/rollback', 'POST', {
+                          targetRevision: item.value.revision,
+                          revision,
+                        });
+                        await load();
+                      }, `已回滚到 v${item.value.revision}`)}>回滚</button
+                  >
+                {/if}
+              </div>
+            {/each}
+          {/if}
         </section>
       </div>
       <section class="panel stack" style="margin-top:24px">
@@ -600,7 +728,56 @@
             <p class="footnote">
               接收范围：{w.value
                 .receive}。主动参与还需模型校准、兴趣判断和实际协议许可。
-            </p>{/each}
+            </p>
+            <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
+              <select
+                aria-label="限时氛围覆盖"
+                bind:value={atmosphereForm.tone}
+                style="max-width:140px"
+              >
+                <option value="professional">认真讨论</option>
+                <option value="neutral">中性简短</option>
+                <option value="supportive">温和支持</option>
+                <option value="playful">轻松接梗</option>
+              </select>
+              <select
+                aria-label="覆盖时长"
+                bind:value={atmosphereForm.ttlMs}
+                style="max-width:120px"
+              >
+                <option value={1800000}>30 分钟</option>
+                <option value={3600000}>1 小时</option>
+                <option value={7200000}>2 小时</option>
+              </select>
+              <button
+                class="secondary tiny"
+                disabled={busy}
+                onclick={() =>
+                  action(
+                    () =>
+                      api('workspaces/atmosphere', 'POST', {
+                        workspaceId: w.value.id,
+                        tone: atmosphereForm.tone,
+                        ttlMs: Number(atmosphereForm.ttlMs),
+                        reason: atmosphereForm.reason,
+                      }),
+                    '已应用限时氛围覆盖。',
+                  )}>应用限时覆盖</button
+              >
+              <button
+                class="secondary tiny"
+                disabled={busy}
+                onclick={() =>
+                  action(
+                    () =>
+                      api(
+                        `workspaces/atmosphere?scope=${encodeURIComponent(w.value.id)}`,
+                        'DELETE',
+                      ),
+                    '已清除氛围覆盖。',
+                  )}>清除覆盖</button
+              >
+            </div>{/each}
         </section>
         <div>
           <section class="panel stack">
@@ -635,6 +812,16 @@
                   {#if r.value.draft}<p style="font-size:13px">
                       {r.value.draft}
                     </p>{/if}
+                  <div class="actions" style="margin-top:8px">
+                    {#each ['good', 'too_talkative', 'wrong_target', 'false_positive_block'] as label}
+                      <button
+                        class="secondary tiny"
+                        disabled={busy}
+                        onclick={() => recordFeedback(r.value.id, label)}
+                        >{feedbackLabels[label]}</button
+                      >
+                    {/each}
+                  </div>
                 </div>
               </div>{:else}<p class="muted">参与判断会在这里显示。</p>{/each}
           </section>
@@ -642,8 +829,23 @@
       </div>
     {:else if section === 'usage'}
       <div class="notice">
-        展示最近 200
-        次调用。原生用量、未知用量分别保留；目前没有配置价格表，费用不估算为零。
+        展示最近 200 次调用。已报告：{items.filter(
+          (r) => r.value.status === 'reported',
+        ).length} · 未知：{items.filter((r) => r.value.status === 'unknown')
+          .length} · 失败：{items.filter((r) => r.value.status === 'failed')
+          .length}。目前没有配置价格表，费用不估算为零。
+      </div>
+      <div class="actions" style="margin-bottom:16px">
+        <a
+          class="button-link secondary"
+          href="/api/usage/export"
+          download="mimic-usage.json">导出脱敏 JSON</a
+        >
+        <a
+          class="button-link secondary"
+          href="/api/usage/export?format=csv"
+          download="mimic-usage.csv">导出脱敏 CSV</a
+        >
       </div>
       <section class="panel table-wrap">
         <table>
@@ -678,7 +880,21 @@
       </section>
     {:else if section === 'logs'}
       <section class="panel">
-        <h2>执行时间线</h2>
+        <div class="panel-title">
+          <h2>执行时间线</h2>
+          <span class="badge neutral"
+            >{streamState === 'connected'
+              ? '实时连接'
+              : streamState === 'reconnecting'
+                ? '重连中'
+                : '手动刷新'}</span
+          >
+        </div>
+        {#if feedbackSummary}
+          <p class="muted" style="margin-bottom:12px">
+            人工标注：{feedbackSummary.total} 条（原生概率决策：{feedbackSummary.nativeDecisions}，文本桥接/未知：{feedbackSummary.unknownDecisions}）
+          </p>
+        {/if}
         {#each items as row}<details>
             <summary
               ><span class="badge"
@@ -1026,6 +1242,17 @@
               >{system?.sandboxConfigured ? '已配置' : '待配置'}</span
             >
           </div>
+          {#if health?.components}
+            <h3 style="margin-top:16px">组件健康</h3>
+            {#each Object.entries(health.components) as [name, info]}
+              <div class="row">
+                <span class="grow muted">{name}</span>
+                <span class="badge neutral"
+                  >{(info as { status?: string }).status ?? 'unknown'}</span
+                >
+              </div>
+            {/each}
+          {/if}
         </section>
         <section class="panel stack">
           <h2>数据维护</h2>

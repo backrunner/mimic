@@ -435,6 +435,11 @@ export class ConversationEngine {
       run.reason = reason;
       run.endedAt = Date.now();
       runRevision = await this.#save(run, runRevision);
+      this.state.emit('run', {
+        key: `run:${run.id}`,
+        scope: run.workspaceId,
+        value: run,
+      });
     };
     let observedMessages: Message[] = [];
     try {

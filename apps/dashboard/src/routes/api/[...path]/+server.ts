@@ -11,18 +11,21 @@ const proxy: RequestHandler = async ({ params, request, url }) => {
           'utf8',
         )
       ).trim();
+    const isStream = params.path === 'logs/stream';
     const response = await fetch(
       `${process.env.MIMIC_API_URL ?? 'http://127.0.0.1:3212'}/api/${params.path}${url.search}`,
       {
         method: request.method,
         headers: {
           authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
+          ...(isStream
+            ? { accept: 'text/event-stream' }
+            : { 'content-type': 'application/json' }),
         },
         ...(['GET', 'HEAD'].includes(request.method)
           ? {}
           : { body: await request.text() }),
-        signal: AbortSignal.timeout(60000),
+        signal: isStream ? request.signal : AbortSignal.timeout(60000),
         redirect: 'error',
       },
     );
@@ -31,7 +34,7 @@ const proxy: RequestHandler = async ({ params, request, url }) => {
       headers: {
         'content-type':
           response.headers.get('content-type') ?? 'application/json',
-        'cache-control': 'no-store',
+        'cache-control': isStream ? 'no-cache, no-store' : 'no-store',
       },
     });
   } catch {

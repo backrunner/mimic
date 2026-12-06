@@ -289,13 +289,130 @@ export async function createApp(
       );
     }, 86400000);
     maintenance.unref();
+    const sseClients = new Set<() => void>();
+    const componentHealth = async () => {
+      const stats = await db.stats();
+      const cfg = state.config;
+      const openBreakers = cfg.memory.bindings
+        .map((b) => ({
+          workspaceId: b.workspaceId,
+          ...memory.breakerState(b.workspaceId),
+        }))
+        .filter((b) => b.open);
+      return {
+        status: cfg.paused
+          ? 'paused'
+          : openBreakers.length || cfg.safety.mode === 'off'
+            ? 'degraded'
+            : 'ready',
+        mode: cfg.mode,
+        revision: state.revision,
+        components: {
+          storage: { status: 'ready', ...stats },
+          ai: {
+            status: Object.keys(cfg.routes).length ? 'ready' : 'unconfigured',
+            configuredRoles: Object.keys(cfg.routes),
+            lanes: ai.stats(),
+          },
+          qq: {
+            status:
+              !cfg.qq.enabled || cfg.disabledPlugins.includes('protocol-qq')
+                ? 'disabled'
+                : cfg.qq.appId && cfg.qq.secretRef
+                  ? 'ready'
+                  : 'degraded',
+            receive: cfg.qq.receive,
+            proactive: cfg.qq.proactive,
+          },
+          memory: {
+            status: !cfg.memory.enabled
+              ? 'disabled'
+              : openBreakers.length
+                ? 'degraded'
+                : 'ready',
+            provider: cfg.memory.provider,
+            bindings: cfg.memory.bindings.length,
+            openBreakers,
+            brokerEnabled: cfg.memory.broker.enabled,
+          },
+          scheduler: {
+            status: cfg.disabledPlugins.includes('behavior-scheduled')
+              ? 'disabled'
+              : 'ready',
+          },
+          safety: {
+            status: cfg.safety.mode === 'off' ? 'degraded' : 'ready',
+            mode: cfg.safety.mode,
+            provider: engine.safety.id,
+          },
+          sandbox: {
+            status: process.env.MIMIC_SANDBOX_URL
+              ? 'configured'
+              : 'unconfigured',
+            driver: cfg.tools.sandboxDriver,
+          },
+        },
+      };
+    };
     const api = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname === '/health/live')
         return send(res, 200, { status: 'alive' });
+      if (url.pathname === '/health/ready') {
+        try {
+          await db.stats();
+          if (state.revision < 1)
+            return send(res, 503, {
+              status: 'not_ready',
+              reason: 'config_uninitialized',
+            });
+          return send(res, 200, {
+            status: 'ready',
+            mode: state.config.mode,
+            paused: state.config.paused,
+          });
+        } catch (e) {
+          return send(res, 503, {
+            status: 'not_ready',
+            reason: errorCode(e),
+          });
+        }
+      }
       if (!authorized(req.headers.authorization, token!))
         return send(res, 401, { error: 'unauthorized' });
       try {
+        if (
+          req.method === 'GET' &&
+          (url.pathname === '/health/components' ||
+            url.pathname === '/api/health')
+        )
+          return send(res, 200, await componentHealth());
+        if (req.method === 'GET' && url.pathname === '/api/logs/stream') {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-store',
+            connection: 'keep-alive',
+            'x-content-type-options': 'nosniff',
+          });
+          res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+          const unsubscribe = state.subscribe(({ type, data }) => {
+            if (res.destroyed || res.writableEnded) return;
+            res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+          });
+          const ping = setInterval(() => {
+            if (!res.destroyed && !res.writableEnded) res.write(': ping\n\n');
+          }, 15000);
+          ping.unref();
+          const stopStream = () => {
+            clearInterval(ping);
+            unsubscribe();
+            sseClients.delete(stopStream);
+            if (!res.destroyed && !res.writableEnded) res.end();
+          };
+          sseClients.add(stopStream);
+          req.on('close', stopStream);
+          return;
+        }
         const scope = url.searchParams.get('scope') ?? undefined;
         const limit = Math.min(
           Number(url.searchParams.get('limit') ?? 100),
@@ -922,6 +1039,196 @@ export async function createApp(
           await engine.cancelAll();
           return send(res, 200, await pruneHistory(state));
         }
+        if (req.method === 'GET' && url.pathname === '/api/soul/history') {
+          const rows = await db.list<{
+            revision: number;
+            botName: string;
+            soul: string;
+            at: number;
+          }>('soul-version', 'system', Math.min(limit, 30));
+          return send(res, 200, { items: rows });
+        }
+        if (req.method === 'POST' && url.pathname === '/api/soul/rollback') {
+          const input = z
+            .object({
+              targetRevision: z.number().int().positive(),
+              revision: z.number().int().positive(),
+            })
+            .strict()
+            .parse(data);
+          const target = await db.get<{
+            revision: number;
+            botName: string;
+            soul: string;
+          }>(`soul-version:${String(input.targetRevision).padStart(8, '0')}`);
+          if (!target) throw new Error('soul_version_missing');
+          await state.save(
+            {
+              ...state.config,
+              botName: target.value.botName,
+              soul: target.value.soul,
+            },
+            input.revision,
+          );
+          await state.audit('soul.rollback', {
+            targetRevision: input.targetRevision,
+            revision: state.revision,
+          });
+          await engine.cancelAll();
+          return send(res, 200, {
+            config: state.config,
+            revision: state.revision,
+          });
+        }
+        if (url.pathname === '/api/feedback') {
+          if (req.method === 'GET') {
+            const [feedbackRows, runRows] = await Promise.all([
+              db.list<{
+                runId: string;
+                label: string;
+                note?: string;
+                runStatus?: string;
+                runReason?: string;
+                at: number;
+              }>('feedback', scope, limit),
+              db.list<Run>('run', scope, 200),
+            ]);
+            const byLabel: Record<string, number> = {};
+            for (const r of feedbackRows)
+              byLabel[r.value.label] = (byLabel[r.value.label] ?? 0) + 1;
+            let nativeDecisions = 0,
+              unknownDecisions = 0;
+            for (const r of runRows) {
+              const vals = Object.values(r.value.answers ?? {});
+              if (!vals.length) continue;
+              if (vals.some((a) => a.uncertainty === 'unknown'))
+                unknownDecisions++;
+              else nativeDecisions++;
+            }
+            return send(res, 200, {
+              items: feedbackRows,
+              summary: {
+                total: feedbackRows.length,
+                byLabel,
+                nativeDecisions,
+                unknownDecisions,
+              },
+            });
+          }
+          if (req.method === 'POST') {
+            const input = z
+              .object({
+                runId: z.string().min(1).max(200),
+                workspaceId: z.string().min(1).max(200),
+                label: z.enum([
+                  'good',
+                  'too_talkative',
+                  'wrong_target',
+                  'missed_context',
+                  'wrong_tone',
+                  'false_positive_block',
+                ]),
+                note: z.string().max(500).optional(),
+              })
+              .strict()
+              .parse(data);
+            const runRow = await db.get<Run>(`run:${input.runId}`);
+            if (!runRow || runRow.scope !== input.workspaceId)
+              throw new Error('run_missing');
+            const id = uid();
+            const value = {
+              runId: input.runId,
+              label: input.label,
+              note: input.note,
+              runStatus: runRow.value.status,
+              runReason: runRow.value.reason,
+              at: Date.now(),
+            };
+            await db.commit([
+              {
+                key: `feedback:${id}`,
+                kind: 'feedback',
+                scope: input.workspaceId,
+                value,
+                expected: null,
+              },
+            ]);
+            await state.audit('feedback.recorded', value, input.workspaceId);
+            return send(res, 201, { id, value });
+          }
+        }
+        if (req.method === 'GET' && url.pathname === '/api/usage/export') {
+          const rows = await db.list<Usage>('usage', scope, 1000);
+          const sanitized = rows.map((r) => ({
+            id: r.value.id,
+            at: r.value.at,
+            workspaceId: r.value.workspaceId,
+            pluginId: r.value.pluginId,
+            role: r.value.role,
+            connectionId: r.value.connectionId,
+            model: r.value.model,
+            operation: r.value.operation,
+            status: r.value.status,
+            inputTokens: r.value.inputTokens ?? null,
+            outputTokens: r.value.outputTokens ?? null,
+            cacheTokens: r.value.cacheTokens ?? null,
+            units: r.value.units ?? null,
+            durationMs: r.value.durationMs,
+            requestChars: r.value.requestChars ?? null,
+            error: r.value.error ?? null,
+          }));
+          if (url.searchParams.get('format') === 'csv') {
+            const cols = [
+              'id',
+              'at',
+              'workspaceId',
+              'pluginId',
+              'role',
+              'connectionId',
+              'model',
+              'operation',
+              'status',
+              'inputTokens',
+              'outputTokens',
+              'cacheTokens',
+              'units',
+              'durationMs',
+              'requestChars',
+              'error',
+            ] as const;
+            const csvCell = (v: unknown) => {
+              const s = v === null || v === undefined ? '' : String(v);
+              return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+            };
+            const csv = [
+              cols.join(','),
+              ...sanitized.map((row) =>
+                cols.map((c) => csvCell(row[c])).join(','),
+              ),
+            ].join('\n');
+            res.writeHead(200, {
+              'content-type': 'text/csv; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            });
+            return res.end(csv);
+          }
+          const coverage = {
+            total: sanitized.length,
+            reported: sanitized.filter((u) => u.status === 'reported').length,
+            unknown: sanitized.filter((u) => u.status === 'unknown').length,
+            failed: sanitized.filter((u) => u.status === 'failed').length,
+            inputTokens: sanitized.reduce(
+              (n, u) => n + (u.inputTokens ?? 0),
+              0,
+            ),
+            outputTokens: sanitized.reduce(
+              (n, u) => n + (u.outputTokens ?? 0),
+              0,
+            ),
+          };
+          return send(res, 200, { coverage, items: sanitized });
+        }
         if (req.method === 'POST' && url.pathname === '/api/soul/reload') {
           const soul = await readFile(join(dataDir, 'soul.md'), 'utf8');
           await state.save({ ...state.config, soul }, state.revision);
@@ -991,6 +1298,7 @@ export async function createApp(
       ingress,
       async close() {
         clearInterval(maintenance);
+        for (const stop of [...sseClients]) stop();
         lifecycle.abort();
         for (const adapter of protocols.values()) await adapter.stop?.();
         await scheduler.stop();

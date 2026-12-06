@@ -29,10 +29,24 @@ export class State {
   #master!: Buffer;
   #secrets = new Map<string, string>();
   #saveQueue: Promise<unknown> = Promise.resolve();
+  #listeners = new Set<(event: { type: string; data: unknown }) => void>();
   constructor(
     readonly db: StorageProvider,
     readonly dataDir: string,
   ) {}
+  subscribe(listener: (event: { type: string; data: unknown }) => void) {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+  emit(type: string, data: unknown) {
+    for (const listener of this.#listeners) {
+      try {
+        listener({ type, data });
+      } catch {}
+    }
+  }
   getMany<T>(keys: string[]) {
     if (!keys.length) return Promise.resolve([]);
     const useBatch =
@@ -136,6 +150,11 @@ export class State {
       if (url.protocol === 'http:' && c.provider !== 'local')
         throw new Error('provider_https_required');
     }
+    const soulChanged =
+      expected === 0 ||
+      config.soul !== this.config.soul ||
+      config.botName !== this.config.botName;
+    const nextRevision = expected + 1;
     await this.db.commit([
       {
         key: 'config',
@@ -144,9 +163,25 @@ export class State {
         value: config,
         expected: expected || null,
       },
+      ...(soulChanged
+        ? [
+            {
+              key: `soul-version:${String(nextRevision).padStart(8, '0')}`,
+              kind: 'soul-version',
+              scope: 'system',
+              value: {
+                revision: nextRevision,
+                botName: config.botName,
+                soul: config.soul,
+                at: Date.now(),
+              },
+              expected: null,
+            },
+          ]
+        : []),
     ]);
     this.config = config;
-    this.revision = expected + 1;
+    this.revision = nextRevision;
     this.#configAbort.abort();
     this.#configAbort = new AbortController();
     await writeFile(join(this.dataDir, 'soul.md'), config.soul, {
@@ -252,14 +287,17 @@ export class State {
     details: Record<string, unknown> = {},
     workspace = 'system',
   ) {
+    const key = `audit:${uid()}`;
+    const value = { event, details, at: Date.now() };
     await this.db.commit([
       {
-        key: `audit:${uid()}`,
+        key,
         kind: 'audit',
         scope: workspace,
-        value: { event, details, at: Date.now() },
+        value,
         expected: null,
       },
     ]);
+    this.emit('audit', { key, scope: workspace, value });
   }
 }
