@@ -27,7 +27,7 @@ import { MemStationTransport } from '../../../plugins/memory-memstation/src/inde
 import { MemoryBroker } from '../../../packages/ai-runtime/src/memory-broker.js';
 import {
   QQAdapter,
-  normalizeQQ,
+  normalizeQQEvent,
   verifyQQ,
   qqChallenge,
 } from '../../../plugins/protocol-qq/src/index.js';
@@ -147,6 +147,9 @@ export async function createApp(
           coverage: () => 'all_messages',
           async send() {
             return { status: 'sent' as const, id: `local-${uid()}` };
+          },
+          async react() {
+            return { status: 'sent' as const, id: `local-react-${uid()}` };
           },
         },
       ],
@@ -606,6 +609,7 @@ export async function createApp(
                 ...row.value,
                 name: input.name,
                 paused: input.paused,
+                protocolPaused: false,
                 proactive: input.proactive,
                 revision: row.value.revision + 1,
               },
@@ -614,6 +618,69 @@ export async function createApp(
           ]);
           await engine.cancelAll();
           return send(res, 200, { ok: true });
+        }
+        if (url.pathname === '/api/workspaces/atmosphere') {
+          if (req.method === 'POST') {
+            const input = z
+              .object({
+                workspaceId: z.string().min(1).max(200),
+                tone: z.enum([
+                  'professional',
+                  'playful',
+                  'supportive',
+                  'neutral',
+                ]),
+                ttlMs: z
+                  .number()
+                  .int()
+                  .min(60000)
+                  .max(4 * 3600000)
+                  .default(1800000),
+                reason: z.string().min(1).max(200).default('admin_override'),
+              })
+              .strict()
+              .parse(data);
+            const wsRow = await db.get<Workspace>(
+              `workspace:${input.workspaceId}`,
+            );
+            if (!wsRow) throw new Error('workspace_missing');
+            const now = Date.now(),
+              key = `atmosphere-override:${input.workspaceId}`,
+              prior = await db.get(key);
+            const override = {
+              tone: input.tone,
+              reason: input.reason,
+              setAt: now,
+              expiresAt: now + input.ttlMs,
+            };
+            await db.commit([
+              {
+                key,
+                kind: 'atmosphere-override',
+                scope: input.workspaceId,
+                value: override,
+                expected: prior?.revision ?? null,
+                at: now,
+              },
+            ]);
+            await state.audit(
+              'workspace.atmosphere_override',
+              override,
+              input.workspaceId,
+            );
+            await engine.cancelAll();
+            return send(res, 200, { override });
+          }
+          if (req.method === 'DELETE') {
+            if (!scope) throw new Error('workspace_missing');
+            const row = await db.get(`atmosphere-override:${scope}`);
+            if (row) {
+              await db.delete(row.key, row.revision);
+              await state.audit('workspace.atmosphere_cleared', {}, scope);
+              await engine.cancelAll();
+            }
+            return send(res, 200, { ok: true });
+          }
         }
         if (req.method === 'POST' && url.pathname === '/api/replay') {
           const input = z
@@ -902,16 +969,11 @@ export async function createApp(
           )
         )
           return send(res, 401, { error: 'invalid_signature' });
-        if (
-          [
-            'GROUP_MESSAGE_CREATE',
-            'GROUP_AT_MESSAGE_CREATE',
-            'C2C_MESSAGE_CREATE',
-          ].includes(input.t)
-        ) {
-          const message = normalizeQQ(input, state.config.qq.appId);
-          if (message) await engine.ingest(message);
-        }
+        const normalized = normalizeQQEvent(input, state.config.qq.appId);
+        if (normalized?.type === 'message')
+          await engine.ingest(normalized.message);
+        else if (normalized?.type === 'workspace')
+          await engine.handleWorkspaceEvent(normalized.event);
         return send(res, 200, { op: 12 });
       } catch (e) {
         return send(res, 422, { error: errorCode(e) });

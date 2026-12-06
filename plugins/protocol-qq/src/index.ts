@@ -11,6 +11,7 @@ import type {
   SendAction,
   Delivery,
   ProtocolAdapter,
+  WorkspaceEvent,
 } from '../../../packages/contracts/src/index.js';
 import { State, hash } from '../../../packages/core/src/state.js';
 import { limitedJson } from '../../../packages/ai-runtime/src/index.js';
@@ -64,61 +65,133 @@ export function qqChallenge(secret: string, plain: string, timestamp: string) {
     ).toString('hex'),
   };
 }
-const envelope = z.object({
-  t: z.string(),
-  id: z.string().optional(),
-  d: z.object({
-    id: z.string(),
-    content: z.string().default(''),
-    timestamp: z.string(),
-    group_openid: z.string().optional(),
-    author: z.object({
+const messageBody = z.object({
+  id: z.string(),
+  content: z.string().default(''),
+  timestamp: z.union([z.string(), z.number()]).optional(),
+  group_openid: z.string().optional(),
+  author: z
+    .object({
       id: z.string().optional(),
       member_openid: z.string().optional(),
       user_openid: z.string().optional(),
       username: z.string().optional(),
       bot: z.boolean().optional(),
-    }),
-    mentions: z
-      .array(
-        z.object({
-          id: z.string().optional(),
-          member_openid: z.string().optional(),
-        }),
-      )
-      .default([]),
-    message_scene: z.object({ ext: z.array(z.string()).optional() }).optional(),
-    attachments: z
-      .array(
-        z.object({
-          url: z.string(),
-          content_type: z.string().default('unknown'),
-        }),
-      )
-      .default([]),
-  }),
+    })
+    .optional(),
+  mentions: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        member_openid: z.string().optional(),
+      }),
+    )
+    .default([]),
+  message_scene: z.object({ ext: z.array(z.string()).optional() }).optional(),
+  attachments: z
+    .array(
+      z.object({
+        url: z.string(),
+        content_type: z.string().default('unknown'),
+      }),
+    )
+    .default([]),
 });
-export function normalizeQQ(
+const lifecycleBody = z.object({
+  group_openid: z.string().optional(),
+  openid: z.string().optional(),
+  user_openid: z.string().optional(),
+  timestamp: z.union([z.string(), z.number()]).optional(),
+  op_member_openid: z.string().optional(),
+});
+const rawEnvelope = z.object({
+  t: z.string(),
+  id: z.string().optional(),
+  d: z.unknown(),
+});
+function parseQQTimestamp(
+  value: string | number | undefined,
+  fallback: number,
+) {
+  if (value === undefined) return fallback;
+  if (typeof value === 'number')
+    return value > 1e12 ? Math.trunc(value) : Math.trunc(value * 1000);
+  if (/^\d{10}$/.test(value)) return Number(value) * 1000;
+  if (/^\d{13}$/.test(value)) return Number(value);
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) throw new Error('qq_invalid_time');
+  return parsed;
+}
+export type QQNormalizedEvent =
+  | { type: 'message'; message: Message }
+  | { type: 'workspace'; event: WorkspaceEvent };
+const QQ_LIFECYCLE_EVENTS: Record<string, WorkspaceEvent['kind']> = {
+  GROUP_DEL_ROBOT: 'removed',
+  GROUP_ADD_ROBOT: 'added',
+  GROUP_MSG_REJECT: 'rejected',
+  GROUP_MSG_RECEIVE: 'accepted',
+  FRIEND_DEL: 'removed',
+  FRIEND_ADD: 'added',
+  C2C_MSG_REJECT: 'rejected',
+  C2C_MSG_RECEIVE: 'accepted',
+};
+export function normalizeQQEvent(
   payload: unknown,
   appId: string,
   now = Date.now(),
-): Message | undefined {
-  const e = envelope.parse(payload);
-  if (
-    ![
-      'GROUP_MESSAGE_CREATE',
-      'GROUP_AT_MESSAGE_CREATE',
-      'C2C_MESSAGE_CREATE',
-    ].includes(e.t)
-  )
-    return;
-  const d = e.d,
-    group = d.group_openid,
-    person = d.author.member_openid ?? d.author.user_openid ?? d.author.id;
-  if (!person) throw new Error('qq_actor_missing');
+): QQNormalizedEvent | undefined {
+  const e = rawEnvelope.parse(payload);
+  const lifecycleKind = QQ_LIFECYCLE_EVENTS[e.t];
+  if (lifecycleKind) {
+    const d = lifecycleBody.parse(e.d);
+    const group = d.group_openid;
+    const person = d.openid ?? d.user_openid;
+    const target = group ? 'g:' + group : person ? 'u:' + person : undefined;
+    if (!target) throw new Error('qq_workspace_missing');
+    return {
+      type: 'workspace',
+      event: {
+        connectionId: 'qq',
+        workspaceId: `qq:${appId}:${target}`,
+        kind: lifecycleKind,
+        occurredAt: parseQQTimestamp(d.timestamp, now),
+        receivedAt: now,
+        reason: e.t.toLowerCase(),
+      },
+    };
+  }
+  const isDelete = [
+    'GROUP_MESSAGE_DELETE',
+    'PUBLIC_MESSAGE_DELETE',
+    'C2C_MESSAGE_DELETE',
+  ].includes(e.t);
+  const isCreate = [
+    'GROUP_MESSAGE_CREATE',
+    'GROUP_AT_MESSAGE_CREATE',
+    'C2C_MESSAGE_CREATE',
+  ].includes(e.t);
+  if (!isCreate && !isDelete) return;
+  const rawData =
+    isDelete &&
+    e.d &&
+    typeof e.d === 'object' &&
+    'message' in (e.d as Record<string, unknown>)
+      ? (e.d as Record<string, unknown>).message
+      : e.d;
+  const d = messageBody.parse(rawData);
+  const group =
+    d.group_openid ??
+    (e.d && typeof e.d === 'object'
+      ? (e.d as { group_openid?: string }).group_openid
+      : undefined);
+  const person =
+    d.author?.member_openid ?? d.author?.user_openid ?? d.author?.id;
+  if (!person && !group) throw new Error('qq_actor_missing');
+  if (!isDelete && !person) throw new Error('qq_actor_missing');
   const ws = `qq:${appId}:${group ? 'g:' + group : 'u:' + person}`;
-  const occurredAt = Date.parse(d.timestamp);
-  if (!Number.isFinite(occurredAt)) throw new Error('qq_invalid_time');
+  if (!isDelete && d.timestamp === undefined)
+    throw new Error('qq_invalid_time');
+  const occurredAt = parseQQTimestamp(d.timestamp, now);
   const ext = Object.fromEntries(
     (d.message_scene?.ext ?? []).map((v) => {
       const i = v.indexOf('=');
@@ -126,37 +199,53 @@ export function normalizeQQ(
     }),
   );
   return {
-    id: hash([ws, d.id]).slice(0, 32),
-    sourceId: d.id,
-    connectionId: 'qq',
-    workspaceId: ws,
-    actorId: hash([ws, person]).slice(0, 24),
-    actorName: d.author.username ?? person.slice(0, 8),
-    text: d.content,
-    kind: 'created',
-    revision: 1,
-    occurredAt,
-    receivedAt: now,
-    bot: d.author.bot ?? false,
-    direct: !group,
-    mentions: [
-      ...(e.t === 'GROUP_AT_MESSAGE_CREATE' ? ['bot'] : []),
-      ...d.mentions.map((m) =>
-        hash([ws, m.member_openid ?? m.id]).slice(0, 24),
-      ),
-    ],
-    replyTo: ext.ref_msg_idx,
-    attachments: d.attachments.map((a) => ({
-      type: a.content_type,
-      url: a.url,
-    })),
-    protocol: {
-      groupId: group,
-      userId: group ? undefined : person,
-      replyId: d.id,
-      referenceId: ext.msg_idx,
+    type: 'message',
+    message: {
+      id: hash([ws, d.id]).slice(0, 32),
+      sourceId: d.id,
+      connectionId: 'qq',
+      workspaceId: ws,
+      actorId: person ? hash([ws, person]).slice(0, 24) : 'unknown',
+      actorName:
+        d.author?.username ?? (person ? person.slice(0, 8) : 'unknown'),
+      text: isDelete ? '' : d.content,
+      kind: isDelete ? 'deleted' : 'created',
+      revision: 1,
+      occurredAt,
+      receivedAt: now,
+      bot: d.author?.bot ?? false,
+      direct: !group,
+      mentions: isDelete
+        ? []
+        : [
+            ...(e.t === 'GROUP_AT_MESSAGE_CREATE' ? ['bot'] : []),
+            ...d.mentions.map((m) =>
+              hash([ws, m.member_openid ?? m.id]).slice(0, 24),
+            ),
+          ],
+      replyTo: isDelete ? undefined : ext.ref_msg_idx,
+      attachments: isDelete
+        ? []
+        : d.attachments.map((a) => ({
+            type: a.content_type,
+            url: a.url,
+          })),
+      protocol: {
+        groupId: group,
+        userId: group ? undefined : person,
+        replyId: d.id,
+        referenceId: ext.msg_idx,
+      },
     },
   };
+}
+export function normalizeQQ(
+  payload: unknown,
+  appId: string,
+  now = Date.now(),
+): Message | undefined {
+  const normalized = normalizeQQEvent(payload, appId, now);
+  return normalized?.type === 'message' ? normalized.message : undefined;
 }
 export class QQAdapter implements ProtocolAdapter {
   id = 'qq';

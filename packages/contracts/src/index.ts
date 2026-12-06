@@ -47,6 +47,24 @@ export const messageSchema = z
   })
   .strict();
 export type Message = z.infer<typeof messageSchema>;
+export const workspaceEventSchema = z
+  .object({
+    connectionId: id,
+    workspaceId: id,
+    kind: z.enum([
+      'removed',
+      'added',
+      'muted',
+      'unmuted',
+      'rejected',
+      'accepted',
+    ]),
+    occurredAt: z.number().int(),
+    receivedAt: z.number().int(),
+    reason: z.string().max(200).optional(),
+  })
+  .strict();
+export type WorkspaceEvent = z.infer<typeof workspaceEventSchema>;
 export interface Workspace {
   id: string;
   name: string;
@@ -55,9 +73,16 @@ export interface Workspace {
   revision: number;
   receive: 'all_messages' | 'mentions_only' | 'direct_only' | 'unknown';
   paused: boolean;
+  protocolPaused?: boolean;
   proactive: boolean;
   lastSentAt: number;
   lastObservedAt: number;
+}
+export interface AtmosphereOverride {
+  tone: 'professional' | 'playful' | 'supportive' | 'neutral';
+  reason: string;
+  setAt: number;
+  expiresAt: number;
 }
 export interface Scope {
   workspaceId: string;
@@ -172,6 +197,15 @@ export interface SendAction {
   referenceId?: string;
   proactive: boolean;
 }
+export interface ReactAction {
+  key: string;
+  workspace: Workspace;
+  trigger: Message;
+  emoji: string;
+  targetMessageId: string;
+  referenceId?: string;
+  expiresAt: number;
+}
 export interface ProtocolAdapter {
   coverage?(workspace: Workspace): Workspace['receive'];
   start?(
@@ -181,6 +215,7 @@ export interface ProtocolAdapter {
   stop?(): Promise<void>;
   id: string;
   send(action: SendAction, signal: AbortSignal): Promise<Delivery>;
+  react?(action: ReactAction, signal: AbortSignal): Promise<Delivery>;
 }
 export interface MemoryQuery {
   actorIds?: string[];
@@ -503,6 +538,10 @@ export const configSchema = z
         debounceMs: z.number().int().min(0).max(10000).default(1000),
         maxDeferMs: z.number().int().min(0).max(8000).default(2000),
         cooldownMs: z.number().int().min(0).max(3600000).default(30000),
+        globalCooldownMs: z.number().int().min(0).max(300000).default(0),
+        topicCooldownMs: z.number().int().min(0).max(3600000).default(0),
+        actorCooldownMs: z.number().int().min(0).max(3600000).default(0),
+        proactiveWindowLimit: z.number().int().min(1).max(20).default(2),
         maxChars: z.number().int().min(20).max(2000).default(300),
         proactiveCalibrated: z.boolean().default(false),
         quietStart: z.string().default('23:00'),
@@ -513,6 +552,10 @@ export const configSchema = z
         debounceMs: 1000,
         maxDeferMs: 2000,
         cooldownMs: 30000,
+        globalCooldownMs: 0,
+        topicCooldownMs: 0,
+        actorCooldownMs: 0,
+        proactiveWindowLimit: 2,
         maxChars: 300,
         proactiveCalibrated: false,
         quietStart: '23:00',

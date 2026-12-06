@@ -14,6 +14,7 @@ export async function pruneHistory(state: State, now = Date.now()) {
     'budget',
     'topic',
     'frame',
+    'atmosphere-override',
     'group-profile',
     'memory-recall',
   ]) {

@@ -240,6 +240,12 @@ export async function installPlugins(
             enabled()
               ? adapter.send(action, signal)
               : { status: 'failed', code: 'plugin_disabled' },
+          react: adapter.react
+            ? async (action, signal) =>
+                enabled()
+                  ? adapter.react!(action, signal)
+                  : { status: 'failed', code: 'plugin_disabled' }
+            : undefined,
         });
       },
       behavior(id, handler) {
