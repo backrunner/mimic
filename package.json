@@ -28,6 +28,7 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "replay": "tsx scripts/replay.ts",
+    "bench": "tsx scripts/bench-capacity.ts",
     "container:dev": "node scripts/apple-container.mjs up",
     "container:down": "node scripts/apple-container.mjs down",
     "format": "prettier --write packages plugins apps scripts tests *.json *.ts *.yaml",
