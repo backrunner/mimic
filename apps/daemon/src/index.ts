@@ -9,8 +9,13 @@ for (const path of (process.env.MIMIC_PLUGINS ?? '')
   const module = await import(pathToFileURL(resolve(path)).href);
   plugins.push(module.default);
 }
+const isolatedPlugins = (process.env.MIMIC_ISOLATED_PLUGINS ?? '')
+  .split(',')
+  .filter(Boolean)
+  .map((path) => resolve(path));
 const app = await createApp(resolve(process.env.MIMIC_DATA_DIR ?? 'data'), {
   plugins,
+  isolatedPlugins,
 });
 app.api.listen(
   Number(process.env.MIMIC_PORT ?? 3212),

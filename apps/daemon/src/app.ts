@@ -45,6 +45,7 @@ import {
   installPlugins,
   type MimicPlugin,
 } from '../../../packages/plugin-sdk/src/host.js';
+import { IsolatedPluginHost } from '../../../packages/plugin-sdk/src/isolated.js';
 import { catalog } from '../../../packages/plugin-sdk/src/catalog.js';
 import {
   type Message,
@@ -87,6 +88,7 @@ export async function createApp(
     fetcher?: typeof fetch;
     internalToken?: string;
     plugins?: MimicPlugin[];
+    isolatedPlugins?: string[];
     storage?: StorageProvider;
     memory?: MemoryProvider;
   } = {},
@@ -165,6 +167,7 @@ export async function createApp(
       ),
       scheduler = new Scheduler(state, engine);
     const lifecycle = new AbortController();
+    const isolatedHost = new IsolatedPluginHost();
     rollback = async () => {
       lifecycle.abort();
       await Promise.allSettled(
@@ -172,24 +175,34 @@ export async function createApp(
       );
       await scheduler.stop();
       await engine.cancelAll();
+      await isolatedHost.close();
       await memory.close();
       await memoryBroker.close();
     };
     const defaultSafety = createDecisionSafetyPlugin();
     const plugins = options.plugins ?? [];
+    const pluginDeps = {
+      state,
+      db,
+      ai,
+      memory: options.memory ?? memory,
+      engine,
+      scheduler,
+    };
     await installPlugins(
       [defaultSafety, ...plugins],
-      {
-        state,
-        db,
-        ai,
-        memory: options.memory ?? memory,
-        engine,
-        scheduler,
-      },
+      pluginDeps,
       catalog.filter((manifest) => manifest.id !== defaultSafety.manifest.id),
     );
     const installedCatalog = [...catalog, ...plugins.map((p) => p.manifest)];
+    for (const modulePath of options.isolatedPlugins ?? []) {
+      const manifest = await isolatedHost.load(
+        modulePath,
+        pluginDeps,
+        installedCatalog,
+      );
+      installedCatalog.push(manifest);
+    }
     for (const row of await memory.rows<any>('memory-broker'))
       if (row.value.status === 'processing')
         await db.commit([
@@ -1328,6 +1341,7 @@ export async function createApp(
         for (const adapter of protocols.values()) await adapter.stop?.();
         await scheduler.stop();
         await engine.cancelAll();
+        await isolatedHost.close();
         await memory.close();
         await memoryBroker.close();
         await Promise.all([
