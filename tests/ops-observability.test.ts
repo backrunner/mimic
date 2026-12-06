@@ -36,6 +36,7 @@ it('serves readiness and component health diagnostics with proper auth boundarie
   expect(Object.keys(comp.components).sort()).toEqual([
     'ai',
     'memory',
+    'onebot',
     'qq',
     'safety',
     'sandbox',

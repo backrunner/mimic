@@ -31,6 +31,11 @@ import {
   verifyQQ,
   qqChallenge,
 } from '../../../plugins/protocol-qq/src/index.js';
+import {
+  OneBotAdapter,
+  normalizeOneBotEvent,
+  verifyOneBot,
+} from '../../../plugins/protocol-onebot/src/index.js';
 import { createTools } from '../../../plugins/tools/src/index.js';
 import { createVisionMediaParser } from '../../../plugins/media-vision/src/index.js';
 import { builtinModelProviders } from '../../../plugins/models/src/index.js';
@@ -120,7 +125,8 @@ export async function createApp(
           return { allow: false, reason: 'safety_unconfigured' };
         },
       },
-      qq = new QQAdapter(state, options.fetcher);
+      qq = new QQAdapter(state, options.fetcher),
+      onebot = new OneBotAdapter(state, options.fetcher);
     builtinModelProviders.forEach((provider) => ai.register(provider));
     const memory: MemoryService = new MemoryService(state, () => engine.safety);
     memory.register(
@@ -143,6 +149,7 @@ export async function createApp(
     });
     const protocols = new Map<string, ProtocolAdapter>([
       ['qq', qq],
+      ['onebot', onebot],
       [
         'replay',
         {
@@ -338,6 +345,17 @@ export async function createApp(
                   : 'degraded',
             receive: cfg.qq.receive,
             proactive: cfg.qq.proactive,
+          },
+          onebot: {
+            status:
+              !cfg.onebot.enabled ||
+              cfg.disabledPlugins.includes('protocol-onebot')
+                ? 'disabled'
+                : cfg.onebot.selfId
+                  ? 'ready'
+                  : 'degraded',
+            receive: cfg.onebot.receive,
+            proactive: cfg.onebot.proactive,
           },
           memory: {
             status: !cfg.memory.enabled
@@ -1285,6 +1303,44 @@ export async function createApp(
     const ingress = createServer(async (req, res) => {
       if (req.url === '/health/live')
         return send(res, 200, { status: 'alive' });
+      if (req.method === 'POST' && req.url === '/onebot/webhook') {
+        try {
+          if (
+            !state.config.onebot.enabled ||
+            state.config.disabledPlugins.includes('protocol-onebot')
+          )
+            return send(res, 503, { error: 'onebot_disabled' });
+          const raw = await body(req);
+          const secret = state.config.onebot.webhookSecretRef
+            ? await state.secret(state.config.onebot.webhookSecretRef)
+            : '';
+          if (
+            secret &&
+            !verifyOneBot(secret, raw, String(req.headers['x-signature'] ?? ''))
+          )
+            return send(res, 401, { error: 'invalid_signature' });
+          if (
+            state.config.onebot.selfId &&
+            req.headers['x-self-id'] &&
+            String(req.headers['x-self-id']) !== state.config.onebot.selfId
+          )
+            return send(res, 401, { error: 'invalid_self_id' });
+          const input = z
+            .record(z.string(), z.any())
+            .parse(strictJsonBytes(raw));
+          const normalized = normalizeOneBotEvent(
+            input,
+            state.config.onebot.selfId,
+          );
+          if (normalized?.type === 'message')
+            await engine.ingest(normalized.message);
+          else if (normalized?.type === 'workspace')
+            await engine.handleWorkspaceEvent(normalized.event);
+          return send(res, 200, { ok: true });
+        } catch (e) {
+          return send(res, 422, { error: errorCode(e) });
+        }
+      }
       if (req.method !== 'POST' || req.url !== '/qq/webhook')
         return send(res, 404, { error: 'not_found' });
       try {

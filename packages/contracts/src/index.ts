@@ -625,6 +625,27 @@ export const configSchema = z
         receive: 'mentions_only',
         proactive: false,
       }),
+    onebot: z
+      .object({
+        enabled: z.boolean().default(false),
+        baseUrl: z.url().default('http://127.0.0.1:5700'),
+        selfId: z.string().max(64).default(''),
+        accessTokenRef: z.string().max(300).default(''),
+        webhookSecretRef: z.string().max(300).default(''),
+        receive: z
+          .enum(['all_messages', 'mentions_only'])
+          .default('all_messages'),
+        proactive: z.boolean().default(false),
+      })
+      .default({
+        enabled: false,
+        baseUrl: 'http://127.0.0.1:5700',
+        selfId: '',
+        accessTokenRef: '',
+        webhookSecretRef: '',
+        receive: 'all_messages',
+        proactive: false,
+      }),
     tools: z
       .object({
         web: z.boolean().default(true),

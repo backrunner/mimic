@@ -1,6 +1,7 @@
 import type { PluginManifest } from '../../contracts/src/index.js';
 export const catalog: PluginManifest[] = [
   ['protocol-qq', 'QQ 官方机器人', 'protocol', 'qq', ['protocol.send']],
+  ['protocol-onebot', 'OneBot v11', 'protocol', 'plugins', ['protocol.send']],
   ['model-deepseek', 'DeepSeek', 'model', 'models', ['ai.chat']],
   ['model-typesafe', 'TypeSafe · Jev', 'model', 'models', ['ai.participation']],
   ['model-openai', 'OpenAI Decisions', 'model', 'models', ['ai.participation']],
