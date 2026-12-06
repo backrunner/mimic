@@ -14,6 +14,7 @@ import {
   type ChatMessage,
   type ProtocolAdapter,
   type MemoryProvider,
+  type MemoryQuery,
   type ToolPlugin,
   type Answers,
   type SafetyProvider,
@@ -91,6 +92,41 @@ function validateDraft(
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max = 512) {
   if (map.size >= max && !map.has(key)) map.delete(map.keys().next().value!);
   map.set(key, value);
+}
+export function buildMemoryQuery(
+  trigger: Message,
+  messages: Message[],
+  now = Date.now(),
+): { query: string; options: MemoryQuery } {
+  const parts = [trigger.text.trim()];
+  if (trigger.quote?.text) parts.push(trigger.quote.text.trim().slice(0, 180));
+  else if (trigger.replyTo) {
+    const parent = messages.find(
+      (m) =>
+        m.id === trigger.replyTo || m.protocol?.referenceId === trigger.replyTo,
+    );
+    if (parent?.text) parts.push(parent.text.trim().slice(0, 180));
+  }
+  const query = parts.filter(Boolean).join('\n').slice(0, 500) || trigger.text;
+  const actorIds = new Set<string>();
+  for (const mention of trigger.mentions)
+    if (mention && mention !== 'bot') actorIds.add(mention);
+  if (trigger.quote?.actorId && trigger.quote.actorId !== 'bot')
+    actorIds.add(trigger.quote.actorId);
+  const options: MemoryQuery = {};
+  if (actorIds.size) options.actorIds = [...actorIds].slice(0, 8);
+  const text = trigger.text;
+  let windowDays: number | undefined;
+  if (/今天|今日|\btoday\b/i.test(text)) windowDays = 2;
+  else if (/昨天|前天|昨日|\byesterday\b/i.test(text)) windowDays = 4;
+  else if (
+    /上周|这周|最近几天|前几天|\blast week\b|\bpast few days\b/i.test(text)
+  )
+    windowDays = 14;
+  else if (/上个月|这个月|上月|\blast month\b/i.test(text)) windowDays = 45;
+  if (windowDays !== undefined)
+    options.from = new Date(now - windowDays * 86400000).toISOString();
+  return { query, options };
 }
 export class ConversationEngine {
   #startGates = new Map<string, Promise<void>>();
@@ -715,8 +751,9 @@ export class ConversationEngine {
           return await finish('silent', 'participation_share_limit');
       }
       await stage('memory', this.memory.id);
+      const memQuery = buildMemoryQuery(trigger, messages, started);
       const recall = await this.memory
-        .recall(trigger.text, scope)
+        .recall(memQuery.query, scope, memQuery.options)
         .catch(() => ({ status: 'degraded' as const, items: [] }));
       const selectedMemory = selectMemories(
         recall.items,

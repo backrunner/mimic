@@ -110,13 +110,15 @@ export class State {
       config.connections.length
     )
       throw new Error('duplicate_connection');
-    for (const route of Object.values(config.routes))
-      if (
-        !config.connections.some(
-          (c) => c.id === route.connectionId && c.enabled,
+    for (const route of Object.values(config.routes)) {
+      for (const target of [route, ...(route.fallbacks ?? [])])
+        if (
+          !config.connections.some(
+            (c) => c.id === target.connectionId && c.enabled,
+          )
         )
-      )
-        throw new Error('route_connection_missing');
+          throw new Error('route_connection_missing');
+    }
     new Intl.DateTimeFormat('en', { timeZone: config.behavior.timezone });
     if (
       !/^([01]\d|2[0-3]):[0-5]\d$/.test(config.behavior.quietStart) ||

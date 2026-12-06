@@ -47,10 +47,31 @@ export class MemoryService implements MemoryProvider {
   #indexing?: Promise<void>;
   #activeJobs = new Set<string>();
   #pendingMutations = new Map<string, Set<string>>();
+  #breakers = new Map<string, { failures: number; openUntil: number }>();
+  #runCache = new Map<
+    string,
+    {
+      status: 'ready' | 'degraded';
+      items: MemoryItem[];
+      trace: Record<string, unknown>;
+      expiresAt: number;
+    }
+  >();
   constructor(
     readonly state: State,
     readonly safety: () => SafetyProvider,
   ) {}
+  breakerState(workspaceId: string) {
+    const binding = this.binding(workspaceId);
+    if (!binding) return { open: false, failures: 0, openUntil: 0 };
+    const entry = this.#breakers.get(this.fingerprint(binding));
+    const open = !!entry && entry.openUntil > Date.now();
+    return {
+      open,
+      failures: entry?.failures ?? 0,
+      openUntil: open ? entry!.openUntil : 0,
+    };
+  }
   #track(
     scope: string,
     key: string,
@@ -468,10 +489,18 @@ export class MemoryService implements MemoryProvider {
         Date.parse(options.from) > Date.parse(options.to))
     )
       throw new Error('invalid_memory_date_filter');
-    if (!this.binding(scope.workspaceId))
-      return { status: 'disabled' as const, items: [] };
+    const binding = this.binding(scope.workspaceId);
+    if (!binding) return { status: 'disabled' as const, items: [] };
     const started = Date.now(),
       queryId = uid(),
+      bindingHash = this.fingerprint(binding),
+      cacheKey = hash([
+        scope.runId,
+        scope.workspaceId,
+        bindingHash,
+        query,
+        options,
+      ]),
       ctx = this.context(scope.workspaceId, {
         ...scope,
         runId: queryId,
@@ -485,53 +514,101 @@ export class MemoryService implements MemoryProvider {
       items: MemoryItem[];
       trace: Record<string, unknown>;
     };
-    try {
-      await this.checkAudience(scope.workspaceId);
-      await this.provider().probe(ctx, { cached: true });
-      const found = await this.provider().search(query, options, ctx);
-      const items: MemoryItem[] = [];
-      // Any local edit/deletion still awaiting delivery blocks old remote evidence.
-      if (!(await this.pendingMutation(scope.workspaceId))) {
-        const candidates: { item: MemoryItem; cost: number }[] = [];
-        const seen = new Set<string>();
-        const maxChars = this.state.config.memory.maxChars;
-        for (const item of found.items) {
-          if (seen.has(item.id) || !item.sources?.length) continue;
-          const cost = JSON.stringify(item).length;
-          if (cost > maxChars) continue;
-          seen.add(item.id);
-          candidates.push({ item, cost });
-        }
-        const inspected = await Promise.all(
-          candidates.map(({ item }) => this.provider().inspect(item.id, ctx)),
-        );
-        if (!(await this.pendingMutation(scope.workspaceId))) {
-          let remaining = maxChars;
-          for (let i = 0; i < candidates.length; i++) {
-            const { item, cost } = candidates[i]!,
-              current = inspected[i]!;
-            if (
-              cost > remaining ||
-              current.revision !== item.revision ||
-              current.content !== item.content
-            )
-              continue;
-            remaining -= cost;
-            items.push(item);
-          }
-        }
-      }
-      result = {
-        status: found.trace.degraded ? 'degraded' : 'ready',
-        items,
-        trace: { ...found.trace, injected_count: items.length },
-      };
-    } catch (e) {
+    const breaker = this.#breakers.get(bindingHash);
+    if (breaker && breaker.openUntil > Date.now()) {
       result = {
         status: 'degraded',
         items: [],
-        trace: { failure_code: errorCode(e), injected_count: 0 },
+        trace: { failure_code: 'memory_circuit_open', injected_count: 0 },
       };
+    } else {
+      try {
+        await this.checkAudience(scope.workspaceId);
+        const cached = this.#runCache.get(cacheKey);
+        if (
+          cached &&
+          cached.expiresAt > Date.now() &&
+          !(await this.pendingMutation(scope.workspaceId))
+        ) {
+          result = {
+            status: cached.status,
+            items: cached.items,
+            trace: { ...cached.trace, cached: true },
+          };
+        } else {
+          if (cached) this.#runCache.delete(cacheKey);
+          await this.provider().probe(ctx, { cached: true });
+          const found = await this.provider().search(query, options, ctx);
+          const items: MemoryItem[] = [];
+          // Any local edit/deletion still awaiting delivery blocks old remote evidence.
+          if (!(await this.pendingMutation(scope.workspaceId))) {
+            const candidates: { item: MemoryItem; cost: number }[] = [];
+            const seen = new Set<string>();
+            const maxChars = this.state.config.memory.maxChars;
+            for (const item of found.items) {
+              if (seen.has(item.id) || !item.sources?.length) continue;
+              const cost = JSON.stringify(item).length;
+              if (cost > maxChars) continue;
+              seen.add(item.id);
+              candidates.push({ item, cost });
+            }
+            const inspected = await Promise.all(
+              candidates.map(({ item }) =>
+                this.provider().inspect(item.id, ctx),
+              ),
+            );
+            if (!(await this.pendingMutation(scope.workspaceId))) {
+              let remaining = maxChars;
+              for (let i = 0; i < candidates.length; i++) {
+                const { item, cost } = candidates[i]!,
+                  current = inspected[i]!;
+                if (
+                  cost > remaining ||
+                  current.revision !== item.revision ||
+                  current.content !== item.content
+                )
+                  continue;
+                remaining -= cost;
+                items.push(item);
+              }
+            }
+          }
+          this.#breakers.delete(bindingHash);
+          result = {
+            status: found.trace.degraded ? 'degraded' : 'ready',
+            items,
+            trace: { ...found.trace, injected_count: items.length },
+          };
+          if (this.#runCache.size >= 32)
+            this.#runCache.delete(this.#runCache.keys().next().value!);
+          this.#runCache.set(cacheKey, {
+            ...result,
+            expiresAt: Date.now() + 15000,
+          });
+        }
+      } catch (e) {
+        const code = errorCode(e);
+        if (
+          !scope.signal.aborted &&
+          code !== 'memory_audience_mismatch' &&
+          code !== 'memory_unbound'
+        ) {
+          const failures = (this.#breakers.get(bindingHash)?.failures ?? 0) + 1;
+          const threshold = this.state.config.memory.breakerThreshold;
+          this.#breakers.set(bindingHash, {
+            failures,
+            openUntil:
+              failures >= threshold
+                ? Date.now() + this.state.config.memory.breakerCooldownMs
+                : 0,
+          });
+        }
+        result = {
+          status: 'degraded',
+          items: [],
+          trace: { failure_code: code, injected_count: 0 },
+        };
+      }
     }
     await this.state.db.commit([
       {

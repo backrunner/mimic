@@ -286,6 +286,8 @@ export const memoryConfigSchema = z
     timeoutMs: z.number().int().min(100).max(10000).default(1500),
     maxChars: z.number().int().min(100).max(12000).default(5000),
     topN: z.number().int().min(1).max(20).default(6),
+    breakerThreshold: z.number().int().min(1).max(20).default(3),
+    breakerCooldownMs: z.number().int().min(1000).max(300000).default(30000),
     broker: z
       .object({
         enabled: z.boolean().default(false),
@@ -454,11 +456,16 @@ export const connectionSchema = z
     enabled: z.boolean().default(true),
   })
   .strict();
-export const routeSchema = z
+export const routeTargetSchema = z
   .object({
     connectionId: id,
     model: z.string().min(1).max(160),
     maxInputTokens: z.number().int().min(64).max(2000000).optional(),
+  })
+  .strict();
+export const routeSchema = routeTargetSchema
+  .extend({
+    fallbacks: z.array(routeTargetSchema).max(4).optional(),
   })
   .strict();
 export const scheduleSchema = z
@@ -565,15 +572,25 @@ export const configSchema = z
     budgets: z
       .object({
         dailyCalls: z.number().int().min(1).max(100000).default(5000),
+        workspaceDailyCalls: z.number().int().min(0).max(100000).default(0),
+        roleDailyCalls: z
+          .record(z.string(), z.number().int().min(1).max(100000))
+          .default({}),
         runCalls: z.number().int().min(1).max(30).default(14),
         runTimeoutMs: z.number().int().min(1000).max(120000).default(20000),
         maxToolRounds: z.number().int().min(0).max(3).default(3),
+        maxConcurrentHot: z.number().int().min(1).max(64).default(16),
+        maxConcurrentBackground: z.number().int().min(1).max(32).default(4),
       })
       .default({
         dailyCalls: 5000,
+        workspaceDailyCalls: 0,
+        roleDailyCalls: {},
         runCalls: 14,
         runTimeoutMs: 20000,
         maxToolRounds: 3,
+        maxConcurrentHot: 16,
+        maxConcurrentBackground: 4,
       }),
     qq: z
       .object({
