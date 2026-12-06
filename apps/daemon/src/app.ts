@@ -802,32 +802,57 @@ export async function createApp(
         if (req.method === 'POST' && url.pathname === '/api/replay') {
           const input = z
             .object({
+              id: z.string().min(1).max(200).optional(),
               workspace: z.string().min(1).max(80).default('开发回放'),
               actor: z.string().min(1).max(80).default('小林'),
-              text: z.string().min(1).max(16000),
-              mention: z.boolean().default(true),
-              replyTo: z.string().optional(),
+              actorId: z.string().min(1).max(120).optional(),
+              actorName: z.string().min(1).max(120).optional(),
+              text: z.string().max(16000).default(''),
+              mention: z.boolean().optional(),
+              mentions: z.array(z.string().min(1).max(120)).max(100).optional(),
+              replyTo: z.string().min(1).max(200).optional(),
+              quote: z
+                .object({
+                  actorId: z.string().min(1).max(120).optional(),
+                  text: z.string().max(8000),
+                  sourceId: z.string().min(1).max(200).optional(),
+                })
+                .optional(),
+              kind: z.enum(['created', 'edited', 'deleted']).default('created'),
+              revision: z.number().int().positive().default(1),
+              bot: z.boolean().default(false),
+              direct: z.boolean().default(false),
+              schedule: z.boolean().default(true),
             })
             .parse(data);
+          if (input.kind !== 'deleted' && !input.text.length)
+            throw new Error('validation_failed');
+          const id = input.id ?? uid();
+          const mentions = input.mentions
+            ? [...input.mentions]
+            : (input.mention ?? true)
+              ? ['bot']
+              : [];
           const message: Message = {
-            id: uid(),
-            sourceId: uid(),
+            id,
+            sourceId: id,
             connectionId: 'replay',
             workspaceId: `replay:${input.workspace}`,
-            actorId: input.actor,
-            actorName: input.actor,
-            text: input.text,
-            kind: 'created',
-            revision: 1,
+            actorId: input.actorId ?? input.actor,
+            actorName: input.actorName ?? input.actor,
+            text: input.kind === 'deleted' ? '' : input.text,
+            kind: input.kind,
+            revision: input.revision,
             occurredAt: Date.now(),
             receivedAt: Date.now(),
-            bot: false,
-            direct: false,
-            mentions: input.mention ? ['bot'] : [],
+            bot: input.bot,
+            direct: input.direct,
+            mentions,
             attachments: [],
             replyTo: input.replyTo,
+            quote: input.quote,
           };
-          await engine.ingest(message);
+          await engine.ingest(message, { schedule: input.schedule });
           return send(res, 202, { message, localOnly: true });
         }
         if (req.method === 'POST' && url.pathname === '/api/messages/delete') {
