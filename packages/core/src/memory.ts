@@ -42,12 +42,60 @@ export class MemoryService implements MemoryProvider {
   #providers = new Map<string, MemoryTransport>();
   #active?: Promise<void>;
   #timer?: ReturnType<typeof setInterval>;
-  #cursor = '';
   #stop = new AbortController();
+  #indexed = false;
+  #indexing?: Promise<void>;
+  #activeJobs = new Set<string>();
+  #pendingMutations = new Map<string, Set<string>>();
   constructor(
     readonly state: State,
     readonly safety: () => SafetyProvider,
   ) {}
+  #track(
+    scope: string,
+    key: string,
+    kind: Message['kind'],
+    status: MemoryJob['status'],
+  ) {
+    if (
+      status === 'indexed' ||
+      status === 'skipped' ||
+      status === 'dead_letter'
+    )
+      this.#activeJobs.delete(key);
+    else this.#activeJobs.add(key);
+    const pending =
+      kind !== 'created' &&
+      status !== 'accepted' &&
+      status !== 'indexed' &&
+      status !== 'skipped';
+    if (pending) {
+      let set = this.#pendingMutations.get(scope);
+      if (!set) {
+        set = new Set();
+        this.#pendingMutations.set(scope, set);
+      }
+      set.add(key);
+    } else {
+      const set = this.#pendingMutations.get(scope);
+      if (set) {
+        set.delete(key);
+        if (!set.size) this.#pendingMutations.delete(scope);
+      }
+    }
+  }
+  async #ensureIndex() {
+    if (this.#indexed) return;
+    if (this.#indexing) return this.#indexing;
+    this.#indexing = (async () => {
+      for await (const row of this.state.scan<MemoryJob>('memory-outbox'))
+        this.#track(row.scope, row.key, row.value.kind, row.value.status);
+      this.#indexed = true;
+    })().finally(() => {
+      this.#indexing = undefined;
+    });
+    return this.#indexing;
+  }
   register(provider: MemoryTransport) {
     if (this.#providers.has(provider.id))
       throw new Error('duplicate_memory_provider');
@@ -124,16 +172,13 @@ export class MemoryService implements MemoryProvider {
         ? { deliveryReceipt: deliveryReceipt ?? message.sourceId }
         : {}),
     };
+    const key =
+      'memory-outbox:' +
+      hash([message.workspaceId, message.id, message.revision, message.kind]);
+    this.#track(message.workspaceId, key, message.kind, 'pending_policy');
     return [
       {
-        key:
-          'memory-outbox:' +
-          hash([
-            message.workspaceId,
-            message.id,
-            message.revision,
-            message.kind,
-          ]),
+        key,
         kind: 'memory-outbox',
         scope: message.workspaceId,
         value: job,
@@ -165,12 +210,29 @@ export class MemoryService implements MemoryProvider {
   }
   async #flush() {
     if (this.#stop.signal.aborted || !this.state.config.memory.enabled) return;
-    const rows = await this.state.db.scan<MemoryJob>(
-      'memory-outbox',
-      this.#cursor,
-      200,
-    );
-    this.#cursor = rows.length === 200 ? rows.at(-1)!.key : '';
+    await this.#ensureIndex();
+    if (!this.#activeJobs.size) return;
+    const batchKeys = [...this.#activeJobs].slice(0, 200);
+    const fetched = await this.state.getMany<MemoryJob>(batchKeys);
+    const rows: RecordEntry<MemoryJob>[] = [];
+    for (let i = 0; i < batchKeys.length; i++) {
+      const key = batchKeys[i]!,
+        row = fetched[i];
+      if (!row) {
+        this.#activeJobs.delete(key);
+        for (const [scope, set] of this.#pendingMutations) {
+          set.delete(key);
+          if (!set.size) this.#pendingMutations.delete(scope);
+        }
+        continue;
+      }
+      this.#track(row.scope, row.key, row.value.kind, row.value.status);
+      if (
+        !['indexed', 'skipped', 'dead_letter'].includes(row.value.status) &&
+        row.value.nextAt <= Date.now()
+      )
+        rows.push(row);
+    }
     rows.sort(
       (a, b) =>
         Number(b.value.kind === 'deleted') -
@@ -180,15 +242,9 @@ export class MemoryService implements MemoryProvider {
     );
     for (const row of rows) {
       if (this.#stop.signal.aborted) break;
-      if (
-        ['indexed', 'skipped', 'dead_letter'].includes(row.value.status) ||
-        row.value.nextAt > Date.now()
-      )
-        continue;
       const binding = this.binding(row.scope);
       if (!binding) continue;
-      let current = await this.state.db.get<MemoryJob>(row.key);
-      if (!current) continue;
+      let current = row;
       let job = { ...current.value };
       const update = async (
         value: MemoryJob,
@@ -201,14 +257,15 @@ export class MemoryService implements MemoryProvider {
               kind: row.kind,
               scope: row.scope,
               value,
-              expected: current!.revision,
+              expected: current.revision,
               at: row.at,
             },
           ],
           guards,
         );
-        current = (await this.state.db.get<MemoryJob>(row.key))!;
+        current = { ...current, revision: current.revision + 1, value };
         job = value;
+        this.#track(row.scope, row.key, value.kind, value.status);
       };
       try {
         await this.checkAudience(row.scope);
@@ -293,14 +350,16 @@ export class MemoryService implements MemoryProvider {
         }
         if (!job.payload) {
           const mappings: Record<string, { id: string; revision: number }> = {};
-          for (const id of [m.replyTo, m.quote?.sourceId].filter(
+          const lookupIds = [m.replyTo, m.quote?.sourceId].filter(
             Boolean,
-          ) as string[]) {
-            const row = await this.state.db.get<{
+          ) as string[];
+          if (lookupIds.length) {
+            const mappedRows = await this.state.getMany<{
               id: string;
               revision: number;
-            }>(this.mappingKey(binding, id));
-            if (row) mappings[id] = row.value;
+            }>(lookupIds.map((id) => this.mappingKey(binding, id)));
+            for (let i = 0; i < lookupIds.length; i++)
+              if (mappedRows[i]) mappings[lookupIds[i]!] = mappedRows[i]!.value;
           }
           const observed = retractOnly
             ? { ...m, kind: 'deleted' as const, text: '' }
@@ -325,43 +384,48 @@ export class MemoryService implements MemoryProvider {
         const acceptance = receipt.events?.[0];
         if (!acceptance?.message_id) throw new Error('memory_receipt_invalid');
         // Binding and source guards make a concurrent edit/disable fail closed.
+        const nextJob: MemoryJob = {
+          ...job,
+          status: 'accepted',
+          payload: undefined,
+          receiptId: receipt.id,
+          receipt,
+          nextAt: Date.now() + 1000,
+          code: undefined,
+        };
         const writes: Write[] = [
           {
             key: row.key,
             kind: row.kind,
             scope: row.scope,
             at: row.at,
-            value: {
-              ...job,
-              status: 'accepted',
-              payload: undefined,
-              receiptId: receipt.id,
-              receipt,
-              nextAt: Date.now() + 1000,
-              code: undefined,
-            },
-            expected: current!.revision,
+            value: nextJob,
+            expected: current.revision,
           },
         ];
-        for (const id of new Set(
-          [m.id, m.sourceId, m.protocol?.referenceId].filter(
-            Boolean,
-          ) as string[],
-        )) {
-          const key = this.mappingKey(binding, id),
-            prior = await this.state.db.get(key);
+        const sourceIds = [
+          ...new Set(
+            [m.id, m.sourceId, m.protocol?.referenceId].filter(
+              Boolean,
+            ) as string[],
+          ),
+        ];
+        const sourceKeys = sourceIds.map((id) => this.mappingKey(binding, id));
+        const priors = await this.state.getMany(sourceKeys);
+        for (let i = 0; i < sourceKeys.length; i++) {
           writes.push({
-            key,
+            key: sourceKeys[i]!,
             kind: 'memory-source',
             scope: row.scope,
             value: { id: acceptance.message_id, revision: m.revision },
-            expected: prior?.revision ?? null,
+            expected: priors[i]?.revision ?? null,
           });
         }
         await this.state.db.commit(writes, [
           { key: messageRow.key, revision: messageRow.revision },
           { key: 'config', revision: configRevision },
         ]);
+        this.#track(row.scope, row.key, nextJob.kind, nextJob.status);
       } catch (e) {
         const code = errorCode(e);
         if (code === 'revision_conflict') continue;
@@ -423,26 +487,39 @@ export class MemoryService implements MemoryProvider {
     };
     try {
       await this.checkAudience(scope.workspaceId);
-      await this.provider().probe(ctx);
+      await this.provider().probe(ctx, { cached: true });
       const found = await this.provider().search(query, options, ctx);
-      let remaining = this.state.config.memory.maxChars;
       const items: MemoryItem[] = [];
-      const seen = new Set<string>();
-      for (const item of found.items) {
-        const cost = JSON.stringify(item).length;
-        if (seen.has(item.id) || !item.sources?.length || cost > remaining)
-          continue;
-        const current = await this.provider().inspect(item.id, ctx);
-        if (
-          current.revision !== item.revision ||
-          current.content !== item.content
-        )
-          continue;
-        // Any local edit/deletion still awaiting delivery blocks old remote evidence.
-        if (await this.pendingMutation(scope.workspaceId)) continue;
-        remaining -= cost;
-        seen.add(item.id);
-        items.push(item);
+      // Any local edit/deletion still awaiting delivery blocks old remote evidence.
+      if (!(await this.pendingMutation(scope.workspaceId))) {
+        const candidates: { item: MemoryItem; cost: number }[] = [];
+        const seen = new Set<string>();
+        const maxChars = this.state.config.memory.maxChars;
+        for (const item of found.items) {
+          if (seen.has(item.id) || !item.sources?.length) continue;
+          const cost = JSON.stringify(item).length;
+          if (cost > maxChars) continue;
+          seen.add(item.id);
+          candidates.push({ item, cost });
+        }
+        const inspected = await Promise.all(
+          candidates.map(({ item }) => this.provider().inspect(item.id, ctx)),
+        );
+        if (!(await this.pendingMutation(scope.workspaceId))) {
+          let remaining = maxChars;
+          for (let i = 0; i < candidates.length; i++) {
+            const { item, cost } = candidates[i]!,
+              current = inspected[i]!;
+            if (
+              cost > remaining ||
+              current.revision !== item.revision ||
+              current.content !== item.content
+            )
+              continue;
+            remaining -= cost;
+            items.push(item);
+          }
+        }
       }
       result = {
         status: found.trace.degraded ? 'degraded' : 'ready',
@@ -479,12 +556,30 @@ export class MemoryService implements MemoryProvider {
     return result;
   }
   async pendingMutation(workspaceId: string) {
-    return (await this.rows<MemoryJob>('memory-outbox')).some(
-      (r) =>
-        r.scope === workspaceId &&
-        r.value.kind !== 'created' &&
-        !['accepted', 'indexed', 'skipped'].includes(r.value.status),
-    );
+    await this.#ensureIndex();
+    const keys = this.#pendingMutations.get(workspaceId);
+    if (!keys || !keys.size) return false;
+    const list = [...keys];
+    const rows = await this.state.getMany<MemoryJob>(list);
+    let hasPending = false;
+    for (let i = 0; i < list.length; i++) {
+      const key = list[i]!,
+        row = rows[i];
+      if (!row) {
+        this.#activeJobs.delete(key);
+        keys.delete(key);
+        continue;
+      }
+      this.#track(row.scope, row.key, row.value.kind, row.value.status);
+      if (
+        row.scope === workspaceId &&
+        row.value.kind !== 'created' &&
+        !['accepted', 'indexed', 'skipped'].includes(row.value.status)
+      )
+        hasPending = true;
+    }
+    if (!keys.size) this.#pendingMutations.delete(workspaceId);
+    return hasPending;
   }
   async validate(items: MemoryItem[], scope: Scope) {
     if (!items.length) return true;
@@ -496,15 +591,15 @@ export class MemoryService implements MemoryProvider {
     const ctx = this.context(scope.workspaceId, scope);
     try {
       await this.checkAudience(scope.workspaceId);
-      for (const item of items) {
-        const current = await this.provider().inspect(item.id, ctx);
-        if (
-          current.revision !== item.revision ||
-          current.content !== item.content
-        )
-          return false;
-      }
-      return true;
+      const current = await Promise.all(
+        items.map((item) => this.provider().inspect(item.id, ctx)),
+      );
+      if (await this.pendingMutation(scope.workspaceId)) return false;
+      return current.every(
+        (entry, i) =>
+          entry.revision === items[i]!.revision &&
+          entry.content === items[i]!.content,
+      );
     } catch {
       return false;
     }
@@ -529,19 +624,21 @@ export class MemoryService implements MemoryProvider {
     const row = await this.state.db.get<MemoryJob>(key);
     if (!row || row.kind !== 'memory-outbox')
       throw new Error('memory_job_missing');
+    const nextValue: MemoryJob = {
+      ...row.value,
+      status: row.value.receiptId ? 'accepted' : 'retry',
+      attempt: 0,
+      nextAt: 0,
+    };
     await this.state.db.commit([
       {
         ...row,
-        value: {
-          ...row.value,
-          status: row.value.receiptId ? 'accepted' : 'retry',
-          attempt: 0,
-          nextAt: 0,
-        },
+        value: nextValue,
         expected: row.revision,
         at: row.at,
       },
     ]);
+    this.#track(row.scope, row.key, nextValue.kind, nextValue.status);
   }
 }
 function checkReceipt(receipt: Record<string, any>, binding: MemoryBinding) {

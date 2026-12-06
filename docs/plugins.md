@@ -27,7 +27,11 @@
 
 默认 `safety-decisions` 也通过 `MimicPlugin.setup → registrar.safety` 安装；规则、判定问题、阈值解释与结果复用由插件实现。宿主传入 `SafetyExecutionContext`，包含上述作用域服务，以及只读的 `policy: {mode, threshold, revision}` 和 `audit(event, detail)`。审计入口由宿主绑定当前工作区及插件 ID，不需要插件访问核心 State 或数据库。宿主也负责中止等待、禁止停用后的调用和拒绝配置变化后的旧结果。
 
+提供方可声明 `policyVersion`，未声明时采用 manifest version。持久化输入审查结果绑定这个版本；修改规则或规范化策略时需要升级版本，旧允许结果会重新审查。
+
 安全插件声明 `ai.safety` 权限后，可调用 `context.ai.decide('safety', state, questions)`。`routes.safety` 独立选择 decision connection/model，不必跟聊天模型相同；内置模型插件支持原生 System One、Decisions，或结构化文本决策桥接。原生概率和桥接布尔结果仍由模型插件解码，连接、密钥、网络、取消、预算与用量由统一 AI Runtime 持有。插件不获得 provider Key、通用 HTTP 请求入口或 Runtime 对象。
+
+模型插件可选实现 `tokenizer.countInput(options, request)`，对最终请求同步返回非负安全整数。具体分词器、特殊 token 拼写和聊天模板处理属于模型插件；宿主负责预算与通用角色/消息结构校验。内置模型 codec 将已知控制 token 拼写在内容中表示为字面转义，保持结构化 role，不自行拼接聊天模板。自定义本地模型使用不同控制 token 或模板时，需要相应适配，不能认为通用拼写表覆盖所有模型。
 
 例如，角色配置可以分别指向聊天和决策连接：
 
@@ -49,7 +53,9 @@
 
 工具可选择声明 `available()`、`authorize(input, context)`、`projectResult(value, maxChars)` 和 `assetIds(value)`。`ToolExecutionContext` 增加只读的原始 `request`，以及当前运行内已经审查并对模型可见的工具 `results` 副本；不能使用这两个字段切换工作区或获取其他运行的结果。
 
-核心固定执行：当前可用性及 effect 门禁 → 参数 schema → 插件授权 → 语义 Safety/hook → 执行 → 插件结果投影 → 核心序列化限额 → Safety/hook → 回填模型。插件投影不会放宽总预算，未通过审查的结果不会交给后续工具。资产选择也只能引用工具从已审查结果中声明的 ID。
+核心固定执行：整批当前可用性及 effect 门禁 → 整批参数 schema → 整批插件授权和 Safety/hook → 逐个执行 → 插件结果投影 → 核心序列化限额 → Safety/hook → 回填模型。插件投影不会放宽总预算，未通过审查的结果不会交给后续工具。资产选择也只能引用工具从已审查结果中声明的 ID。依赖新检索结果的工具须等结果回填后的下一轮调用；批前检查不会为已经执行的外部动作提供事务回滚。
+
+工具名采用 ASCII 标识符并与声明的 function name 完全相同，调用 ID 不允许 Unicode 混淆、控制字符或模板 token。参数必须是单个 JSON 对象，重复键、转义后的重复键、原型路径键、非有限数字、非法 UTF-8/代理项和超深结构均拒绝。宿主还校验调用与 assistant 工具信封一致、ID 唯一、工具结果一一对应；正文中的 JSON 示例不转换为工具调用。模型插件解码结果仍受这些通用检查约束。
 
 网页 URL 允许范围、搜索结果字段及压缩方式由网页工具插件实现，核心不识别 `web_search`、`web_fetch` 或第三方工具的私有格式。模型 codec 与默认插件也由 daemon 装配；`packages/core`、`packages/ai-runtime` 和 SDK 不反向导入具体 `plugins/` 实现。架构回归会检查这一依赖方向。
 

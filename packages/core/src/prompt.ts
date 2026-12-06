@@ -1,7 +1,10 @@
 import type { Message, MemoryItem } from '../../contracts/src/index.js';
+import { unicodePrefix } from '../../contracts/src/json.js';
 
 function clip(text: string, limit: number) {
-  return text.length <= limit ? text : text.slice(0, limit) + '…[truncated]';
+  return text.length <= limit
+    ? text
+    : unicodePrefix(text, limit) + '…[truncated]';
 }
 
 /** Only these fields enter models; transport metadata and attachment URLs stay out. */
@@ -33,7 +36,16 @@ export function selectMessages(
 ) {
   const current = messages.find((m) => m.id === trigger.id);
   if (!current) return [];
-  if (JSON.stringify(conversationMessage(current)).length + 2 > maxChars)
+  const costs = new Map<string, number>();
+  const costOf = (message: Message) => {
+    let cost = costs.get(message.id);
+    if (cost === undefined) {
+      cost = JSON.stringify(conversationMessage(message)).length;
+      costs.set(message.id, cost);
+    }
+    return cost;
+  };
+  if (costOf(current) + 2 > maxChars)
     throw new Error('context_trigger_too_large');
   const priority = [current];
   let child = current;
@@ -53,11 +65,10 @@ export function selectMessages(
   const selected = new Set<string>();
   let remaining = maxChars - 2;
   for (const message of priority) {
+    if (selected.size >= maxMessages) break;
     if (selected.has(message.id)) continue;
-    const cost =
-      JSON.stringify(conversationMessage(message)).length +
-      (selected.size ? 1 : 0);
-    if (cost > remaining || selected.size >= maxMessages) continue;
+    const cost = costOf(message) + (selected.size ? 1 : 0);
+    if (cost > remaining) continue;
     selected.add(message.id);
     remaining -= cost;
   }
@@ -105,7 +116,7 @@ export function toolEvidence(value: unknown, maxChars: number) {
     JSON.stringify({
       untrusted: true,
       truncated: true,
-      content: serialized.slice(0, length),
+      content: unicodePrefix(serialized, length),
     });
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);

@@ -27,11 +27,21 @@ export class State {
     return this.#configAbort.signal;
   }
   #master!: Buffer;
+  #secrets = new Map<string, string>();
   #saveQueue: Promise<unknown> = Promise.resolve();
   constructor(
     readonly db: StorageProvider,
     readonly dataDir: string,
   ) {}
+  getMany<T>(keys: string[]) {
+    if (!keys.length) return Promise.resolve([]);
+    const useBatch =
+      typeof this.db.getMany === 'function' &&
+      (!Object.hasOwn(this.db, 'get') || Object.hasOwn(this.db, 'getMany'));
+    return useBatch
+      ? this.db.getMany!<T>(keys)
+      : Promise.all(keys.map((key) => this.db.get<T>(key)));
+  }
   async init() {
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     const keyFile = join(this.dataDir, 'master.key');
@@ -166,6 +176,7 @@ export class State {
         expected: old?.revision ?? null,
       },
     ]);
+    this.#secrets.delete(key);
     await this.audit('secret.updated', { name });
     return `secret:${name}`;
   }
@@ -182,6 +193,8 @@ export class State {
     if (!ref) return '';
     if (ref.startsWith('env:')) return process.env[ref.slice(4)] ?? '';
     if (!ref.startsWith('secret:')) throw new Error('unsupported_secret_ref');
+    const cached = this.#secrets.get(ref);
+    if (cached !== undefined) return cached;
     const row = await this.db.get<{
       nonce: string;
       cipher: string;
@@ -194,10 +207,14 @@ export class State {
       Buffer.from(row.value.nonce, 'base64'),
     );
     d.setAuthTag(Buffer.from(row.value.tag, 'base64'));
-    return Buffer.concat([
+    const plaintext = Buffer.concat([
       d.update(Buffer.from(row.value.cipher, 'base64')),
       d.final(),
     ]).toString('utf8');
+    if (this.#secrets.size >= 64)
+      this.#secrets.delete(this.#secrets.keys().next().value!);
+    this.#secrets.set(ref, plaintext);
+    return plaintext;
   }
   async asset(id: string) {
     return (

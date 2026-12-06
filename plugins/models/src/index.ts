@@ -7,6 +7,9 @@ import type {
   ToolDefinition,
   ModelProvider,
 } from '../../../packages/contracts/src/index.js';
+import { strictJson } from '../../../packages/contracts/src/json.js';
+import { literalPromptData, literalPromptText } from './prompt-boundary.js';
+import { toolArguments } from '../../../packages/contracts/src/ai-boundary.js';
 const object = z.record(z.string(), z.unknown());
 const probability = z.number().min(0).max(1);
 function encodeDecision(
@@ -16,6 +19,7 @@ function encodeDecision(
   state: unknown,
   questions: Question[],
 ) {
+  state = literalPromptData(state);
   questions = questions.map((q) => ({
     ...q,
     instructions:
@@ -87,21 +91,49 @@ function decodeDecision(
 ): Answers {
   let raw: Record<string, unknown>;
   if (!native) {
-    const choices = z.array(object).parse(data.choices),
+    const choices = z.array(object).length(1).parse(data.choices),
       msg = object.parse(choices[0]?.message);
-    raw = object.parse(JSON.parse(z.string().parse(msg.content)));
+    if (
+      (msg.role !== undefined && msg.role !== 'assistant') ||
+      msg.refusal ||
+      msg.tool_calls ||
+      msg.function_call ||
+      choices[0]?.finish_reason === 'length' ||
+      choices[0]?.finish_reason === 'content_filter'
+    )
+      throw new Error('invalid_decision_response');
+    raw = object.parse(strictJson(z.string().parse(msg.content)));
   } else if (Array.isArray(data.answers))
-    raw = Object.fromEntries(
+    raw = uniqueRecord(
       data.answers.map((value) => {
         const a = object.parse(value);
         return [z.string().parse(a.name), a];
       }),
+      'duplicate_decision_answer',
     );
   else raw = object.parse(data.answers);
+  if (
+    Object.keys(raw).length !== questions.length ||
+    questions.some((question) => !Object.hasOwn(raw, question.name))
+  )
+    throw new Error('decision_answer_set_mismatch');
   const answers: Answers = {};
   for (const q of questions) {
     const a = native ? object.parse(raw[q.name]) : undefined;
     if (a?.type === 'refusal') throw new Error('decision_refused');
+    if (
+      a?.type !== undefined &&
+      !(q.type === 'predicate' ? ['predicate', 'noul'] : ['choice']).includes(
+        String(a.type),
+      )
+    )
+      throw new Error('decision_type_mismatch');
+    if (
+      a?.noul !== undefined &&
+      a?.probability !== undefined &&
+      a.noul !== a.probability
+    )
+      throw new Error('decision_probability_mismatch');
     if (q.type === 'predicate') {
       const p = native
         ? probability.parse(a?.noul ?? a?.probability)
@@ -119,13 +151,14 @@ function decodeDecision(
       let probabilities: Record<string, number> | undefined;
       if (a?.probabilities) {
         const rawProbabilities = Array.isArray(a.probabilities)
-          ? Object.fromEntries(
+          ? uniqueRecord(
               a.probabilities.map((item) => {
                 const row = z
                   .object({ value: z.string(), probability })
                   .parse(item);
                 return [row.value, row.probability];
               }),
+              'duplicate_distribution_choice',
             )
           : a.probabilities;
         probabilities = z
@@ -156,6 +189,12 @@ function decodeDecision(
   return answers;
 }
 
+function uniqueRecord(entries: [string, unknown][], code: string) {
+  if (new Set(entries.map(([key]) => key)).size !== entries.length)
+    throw new Error(code);
+  return Object.fromEntries(entries);
+}
+
 function encodeText(
   model: string,
   provider: string,
@@ -166,31 +205,66 @@ function encodeText(
     path: '/chat/completions',
     body: {
       model,
-      messages,
+      messages: messages.map((message) => ({
+        ...(literalPromptData(message) as ChatMessage),
+        ...(message.tool_calls
+          ? {
+              tool_calls: message.tool_calls.map((call) => ({
+                ...call,
+                function: {
+                  ...call.function,
+                  arguments: JSON.stringify(
+                    literalPromptData(toolArguments(call.function.arguments)),
+                  ),
+                },
+              })),
+            }
+          : {}),
+      })),
       stream: false,
       max_tokens: 1500,
       ...(provider === 'deepseek' ? { thinking: { type: 'disabled' } } : {}),
-      ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
+      ...(tools.length
+        ? { tools: literalPromptData(tools), tool_choice: 'auto' }
+        : {}),
     },
   };
 }
 function decodeText(data: Record<string, unknown>): Generation {
-  const choices = z.array(object).min(1).parse(data.choices);
+  const choices = z.array(object).length(1).parse(data.choices);
   const m = object.parse(choices[0]!.message);
+  if (m.role !== undefined && m.role !== 'assistant')
+    throw new Error('invalid_generation_authority');
+  if (m.function_call !== undefined || m.functions !== undefined)
+    throw new Error('unsupported_tool_protocol');
+  if (
+    choices[0]!.finish_reason === 'length' ||
+    choices[0]!.finish_reason === 'content_filter'
+  )
+    throw new Error('incomplete_generation');
   if (m.refusal) throw new Error('generation_refused');
   const calls = z
     .array(
-      z.object({
-        id: z.string().min(1).max(200),
-        type: z.literal('function'),
-        function: z.object({
-          name: z.string().min(1).max(100),
-          arguments: z.string().max(40000),
-        }),
-      }),
+      z
+        .object({
+          id: z.string().min(1).max(200),
+          type: z.literal('function'),
+          function: z
+            .object({
+              name: z.string().min(1).max(100),
+              arguments: z.string().max(40000),
+            })
+            .strict(),
+        })
+        .strict(),
     )
     .max(6)
     .parse(m.tool_calls ?? []);
+  if (
+    (choices[0]!.finish_reason === 'tool_calls' && !calls.length) ||
+    (choices[0]!.finish_reason === 'stop' && calls.length)
+  )
+    throw new Error('tool_finish_reason_mismatch');
   const assistant: ChatMessage = {
     role: 'assistant',
     content: z
@@ -291,8 +365,8 @@ export const builtinModelProviders: ModelProvider[] = [
             path: '/rerank',
             body: {
               model,
-              query,
-              documents: documents.map((d) => d.text),
+              query: literalPromptText(query),
+              documents: literalPromptData(documents.map((d) => d.text)),
               top_n: documents.length,
             },
           }),

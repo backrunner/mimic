@@ -5,12 +5,12 @@ import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
 import { eq, and, or, lt, gt, asc, desc } from 'drizzle-orm';
 const sqlite = new DatabaseSync(workerData.path);
 sqlite.exec(
-  'PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;',
+  'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;',
 );
 if (sqlite.prepare('PRAGMA user_version').get().user_version > 1)
   throw new Error('storage_schema_too_new');
 sqlite.exec(
-  `CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS records_listing ON records(kind,scope,at DESC); CREATE INDEX IF NOT EXISTS records_scan ON records(kind,key); PRAGMA user_version=1;`,
+  `CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS records_listing ON records(kind,scope,at DESC); CREATE INDEX IF NOT EXISTS records_scope_at ON records(kind,scope,at DESC,key DESC); CREATE INDEX IF NOT EXISTS records_kind_at ON records(kind,at DESC,key DESC); CREATE INDEX IF NOT EXISTS records_scan ON records(kind,key); PRAGMA user_version=1;`,
 );
 const records = sqliteTable('records', {
   key: text().primaryKey(),
@@ -20,8 +20,19 @@ const records = sqliteTable('records', {
   value: text({ mode: 'json' }).notNull(),
   at: integer().notNull(),
 });
+const statements = new Map();
+function prepared(sql) {
+  let statement = statements.get(sql);
+  if (!statement) {
+    if (statements.size >= 128)
+      statements.delete(statements.keys().next().value);
+    statement = sqlite.prepare(sql);
+    statements.set(sql, statement);
+  }
+  return statement;
+}
 const db = drizzle(async (sql, params, method) => {
-  const statement = sqlite.prepare(sql);
+  const statement = prepared(sql);
   if (method === 'run') return { rows: statement.run(...params) };
   statement.setReturnArrays(true);
   return {
@@ -29,8 +40,27 @@ const db = drizzle(async (sql, params, method) => {
       method === 'get' ? statement.get(...params) : statement.all(...params),
   };
 });
-const get = (key) =>
-  db.select().from(records).where(eq(records.key, key)).get();
+const stmtGet = sqlite.prepare(
+  'SELECT key, kind, scope, revision, value, at FROM records WHERE key = ?',
+);
+const stmtRev = sqlite.prepare('SELECT revision FROM records WHERE key = ?');
+const stmtUpsert = sqlite.prepare(
+  'INSERT INTO records (key, kind, scope, revision, value, at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET kind = excluded.kind, scope = excluded.scope, revision = excluded.revision, value = excluded.value, at = excluded.at',
+);
+const stmtDelete = sqlite.prepare('DELETE FROM records WHERE key = ?');
+function parseRecord(row) {
+  if (!row) return undefined;
+  return {
+    key: row.key,
+    kind: row.kind,
+    scope: row.scope,
+    revision: row.revision,
+    value: JSON.parse(row.value),
+    at: row.at,
+  };
+}
+const get = (key) => parseRecord(stmtGet.get(key));
+const rev = (key) => stmtRev.get(key)?.revision ?? null;
 let queue = Promise.resolve();
 parentPort.on('message', (message) => {
   queue = queue.then(() => handle(message));
@@ -38,7 +68,8 @@ parentPort.on('message', (message) => {
 async function handle({ id, method, args }) {
   try {
     let result;
-    if (method === 'get') result = await get(args[0]);
+    if (method === 'get') result = get(args[0]);
+    else if (method === 'getMany') result = args[0].map((key) => get(key));
     else if (method === 'scan') {
       result = await db
         .select()
@@ -73,27 +104,36 @@ async function handle({ id, method, args }) {
         const [writes, guards = []] = args;
         if (new Set(writes.map((w) => w.key)).size !== writes.length)
           throw new Error('duplicate_write_key');
-        for (const entry of [...guards, ...writes])
+        const revisions = new Map();
+        const readRev = (key) => {
+          if (revisions.has(key)) return revisions.get(key);
+          const current = rev(key);
+          revisions.set(key, current);
+          return current;
+        };
+        for (const entry of guards)
           if (
-            ((await get(entry.key))?.revision ?? null) !==
+            readRev(entry.key) !==
             (entry.expected === undefined ? entry.revision : entry.expected)
           )
             throw new Error('revision_conflict');
+        for (const write of writes)
+          if (
+            readRev(write.key) !==
+            (write.expected === undefined ? write.revision : write.expected)
+          )
+            throw new Error('revision_conflict');
+        const now = Date.now();
         for (const write of writes) {
-          const revision = ((await get(write.key))?.revision ?? 0) + 1;
-          const value = {
-            key: write.key,
-            kind: write.kind,
-            scope: write.scope,
+          const revision = (readRev(write.key) ?? 0) + 1;
+          stmtUpsert.run(
+            write.key,
+            write.kind,
+            write.scope,
             revision,
-            value: write.value,
-            at: write.at ?? Date.now(),
-          };
-          await db
-            .insert(records)
-            .values(value)
-            .onConflictDoUpdate({ target: records.key, set: value })
-            .run();
+            JSON.stringify(write.value),
+            write.at ?? now,
+          );
         }
         sqlite.exec('COMMIT');
         result = true;
@@ -102,9 +142,8 @@ async function handle({ id, method, args }) {
         throw e;
       }
     } else if (method === 'delete') {
-      if ((await get(args[0]))?.revision !== args[1])
-        throw new Error('revision_conflict');
-      await db.delete(records).where(eq(records.key, args[0])).run();
+      if (rev(args[0]) !== args[1]) throw new Error('revision_conflict');
+      stmtDelete.run(args[0]);
       result = true;
     } else if (method === 'stats')
       result = {

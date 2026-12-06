@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { strictJson } from '../../contracts/src/json.js';
+import { toolArguments } from '../../contracts/src/ai-boundary.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   messageSchema,
@@ -71,10 +73,16 @@ export class ConversationEngine {
     const message = messageSchema.parse(input),
       key = `message:${message.workspaceId}:${message.id}`;
     for (let attempt = 0; attempt < 4; attempt++) {
-      const previous = await this.state.db.get<Message>(key),
-        wsRow = await this.state.db.get<Workspace>(
+      const [previousRow, wsEntry] = await this.state.getMany<unknown>([
+          key,
           `workspace:${message.workspaceId}`,
-        );
+        ]),
+        previous = previousRow as
+          | import('../../contracts/src/index.js').RecordEntry<Message>
+          | undefined,
+        wsRow = wsEntry as
+          | import('../../contracts/src/index.js').RecordEntry<Workspace>
+          | undefined;
       if (previous) {
         if (previous.value.kind === 'deleted' && message.kind !== 'deleted')
           return { duplicate: true };
@@ -208,18 +216,18 @@ export class ConversationEngine {
     }
     await promise;
   }
-  async #save(run: Run) {
-    const old = await this.state.db.get(`run:${run.id}`);
+  async #save(run: Run, expected: number | null) {
     await this.state.db.commit([
       {
         key: `run:${run.id}`,
         kind: 'run',
         scope: run.workspaceId,
         value: run,
-        expected: old?.revision ?? null,
+        expected,
         at: run.at,
       },
     ]);
+    return (expected ?? 0) + 1;
   }
   async #run(
     trigger: Message,
@@ -251,29 +259,33 @@ export class ConversationEngine {
       pluginId: 'core',
       signal,
     };
-    const stage = async (name: string, detail?: string) => {
+    let runRevision: number | null = null;
+    const stage = async (name: string, detail?: string, persist = false) => {
       run.stages.push({ stage: name, at: Date.now(), detail });
-      await this.#save(run);
+      if (persist) runRevision = await this.#save(run, runRevision);
     };
     const finish = async (status: Run['status'], reason: string) => {
       run.status = status;
       run.reason = reason;
       run.endedAt = Date.now();
-      await this.#save(run);
+      runRevision = await this.#save(run, runRevision);
     };
     let observedMessages: Message[] = [];
     try {
-      await stage('observe');
-      const wsRow = await this.state.db.get<Workspace>(
+      await stage('observe', undefined, true);
+      const [wsEntry, sourceEntry] = await this.state.getMany<unknown>([
         `workspace:${trigger.workspaceId}`,
-      );
+        `message:${trigger.workspaceId}:${trigger.id}`,
+      ]);
+      const wsRow = wsEntry as
+        | import('../../contracts/src/index.js').RecordEntry<Workspace>
+        | undefined;
       if (!wsRow) throw new Error('workspace_missing');
       const ws = { ...wsRow.value };
       ws.receive =
         this.protocols.get(ws.connectionId)?.coverage?.(ws) ?? ws.receive;
-      const source = await this.state.db.get<Message>(
-        `message:${trigger.workspaceId}:${trigger.id}`,
-      );
+      const source = sourceEntry as
+        import('../../contracts/src/index.js').RecordEntry<Message> | undefined;
       if (
         !proposal &&
         (!source ||
@@ -289,12 +301,19 @@ export class ConversationEngine {
         Date.now() - trigger.occurredAt > (trigger.direct ? 3600000 : 300000)
       )
         return await finish('silent', 'trigger_expired');
-      const contextResult = await screenedContext(
-        this.state,
-        this.safety,
-        trigger,
-        scope,
-      );
+      const [contextResult, rawProfiles, rawTopics] = await Promise.all([
+        screenedContext(this.state, this.safety, trigger, scope),
+        this.state.db.list<{ expiresAt: number; configRevision: number }>(
+          'group-profile',
+          ws.id,
+          1,
+        ),
+        this.state.db.list<{
+          id: string;
+          label: string;
+          sourceIds: string[];
+        }>('topic', ws.id, 6),
+      ]);
       const hook = await this.hooks.run('input.pre', trigger, scope);
       if (!contextResult.allow || !hook.allow)
         return await finish('silent', contextResult.reason);
@@ -307,32 +326,24 @@ export class ConversationEngine {
         limits.decisionMessages,
         limits.decisionChars,
       );
-      const profiles = (
-        await this.state.db.list<{ expiresAt: number; configRevision: number }>(
-          'group-profile',
-          ws.id,
-          1,
-        )
-      ).filter(
+      const profiles = rawProfiles.filter(
         (r) =>
           r.value.expiresAt > Date.now() &&
           r.value.configRevision === this.state.revision,
       );
-      const topics = (
-        await this.state.db.list<{
-          id: string;
-          label: string;
-          sourceIds: string[];
-        }>('topic', ws.id, 6)
-      ).filter((t) =>
-        t.value.sourceIds.every((id) => messages.some((m) => m.id === id)),
+      const messageIds = new Set(messages.map((m) => m.id));
+      const topics = rawTopics.filter((t) =>
+        t.value.sourceIds.every((id) => messageIds.has(id)),
+      );
+      const projectedMessages = new Map(
+        messages.map((m) => [m.id, conversationMessage(m)]),
       );
       const decisionState = {
         now: new Date().toISOString(),
         lastSentAt: ws.lastSentAt,
         soul: this.state.config.soul,
         coverage: ws.receive,
-        messages: decisionMessages.map(conversationMessage),
+        messages: decisionMessages.map((m) => projectedMessages.get(m.id)!),
         trigger: trigger.id,
         proposal,
         groupProfile: profiles[0]?.value
@@ -386,7 +397,7 @@ export class ConversationEngine {
         return await finish('silent', 'proactive_not_authorized');
       if (plan.action === 'defer') {
         run.status = 'deferred';
-        await stage('defer', plan.reason);
+        await stage('defer', plan.reason, true);
         await delay(this.state.config.behavior.maxDeferMs, undefined, {
           signal,
         });
@@ -421,7 +432,10 @@ export class ConversationEngine {
           : String(answers.topic?.value ?? 'unknown');
       run.tone = plan.tone;
       const frameKey = `frame:${ws.id}`;
-      const frame = await this.state.db.get(frameKey);
+      const isNewTopic = answers.topic?.value === 'new';
+      const [frame, existingTopic] = await this.state.getMany(
+        isNewTopic ? [frameKey, topicId] : [frameKey],
+      );
       await this.state.db.commit([
         {
           key: frameKey,
@@ -436,21 +450,22 @@ export class ConversationEngine {
           },
           expected: frame?.revision ?? null,
         },
+        ...(isNewTopic && !existingTopic
+          ? [
+              {
+                key: topicId,
+                kind: 'topic',
+                scope: ws.id,
+                value: {
+                  id: topicId,
+                  label: trigger.text.slice(0, 120),
+                  sourceIds: [trigger.id],
+                },
+                expected: null,
+              },
+            ]
+          : []),
       ]);
-      if (answers.topic?.value === 'new' && !(await this.state.db.get(topicId)))
-        await this.state.db.commit([
-          {
-            key: topicId,
-            kind: 'topic',
-            scope: ws.id,
-            value: {
-              id: topicId,
-              label: trigger.text.slice(0, 120),
-              sourceIds: [trigger.id],
-            },
-            expected: null,
-          },
-        ]);
       const decisionHook = await this.hooks.run('decision.post', plan, scope);
       if (!decisionHook.allow)
         return await finish('silent', 'decision_hook_denied');
@@ -471,17 +486,18 @@ export class ConversationEngine {
         )
       )
         return await finish('silent', 'quiet_hours');
-      const recentRuns = await this.state.db.list<Run>('run', ws.id, 30);
-      if (
-        !direct &&
-        recentRuns.filter(
-          (r) =>
-            r.value.status === 'sent' &&
-            r.value.reason === 'useful_participation' &&
-            r.value.at > started - 300000,
-        ).length >= 2
-      )
-        return await finish('silent', 'participation_share_limit');
+      if (!direct) {
+        const recentRuns = await this.state.db.list<Run>('run', ws.id, 30);
+        if (
+          recentRuns.filter(
+            (r) =>
+              r.value.status === 'sent' &&
+              r.value.reason === 'useful_participation' &&
+              r.value.at > started - 300000,
+          ).length >= 2
+        )
+          return await finish('silent', 'participation_share_limit');
+      }
       await stage('memory', this.memory.id);
       const recall = await this.memory
         .recall(trigger.text, scope)
@@ -502,18 +518,21 @@ export class ConversationEngine {
           memories = selectedMemory;
         else await stage('memory.omitted', verdict.reason);
       }
+      const contextMessages = messages.map((m) => projectedMessages.get(m.id)!);
+      const contextMemory = memories.map(memoryEvidence);
       const context = {
         now: decisionState.now,
         coverage: ws.receive,
         trigger: trigger.id,
         ...(proposal ? { proposal } : {}),
         tone: plan.tone,
-        messages: messages.map(conversationMessage),
-        memory: memories.map(memoryEvidence),
+        messages: contextMessages,
+        memory: contextMemory,
       };
       if (!(await this.hooks.run('context.pre', context, scope)).allow)
         return await finish('silent', 'context_hook_denied');
       const available = availableTools(this.state, this.tools, this.safety);
+      const toolDefinitions = available.map((t) => t.definition);
       const toolResults: { name: string; result: unknown }[] = [];
       const chat: ChatMessage[] = [
         {
@@ -526,9 +545,9 @@ export class ConversationEngine {
         'context',
         JSON.stringify({
           messages: messages.length,
-          historyChars: JSON.stringify(context.messages).length,
+          historyChars: JSON.stringify(contextMessages).length,
           memories: memories.length,
-          memoryChars: JSON.stringify(context.memory).length,
+          memoryChars: JSON.stringify(contextMemory).length,
           decisionChars: JSON.stringify(decisionState).length,
         }),
       );
@@ -547,7 +566,7 @@ export class ConversationEngine {
           chat,
           round === this.state.config.budgets.maxToolRounds
             ? []
-            : available.map((t) => t.definition),
+            : toolDefinitions,
           scope,
         );
         chat.push(result.assistant);
@@ -557,13 +576,23 @@ export class ConversationEngine {
         }
         if (round === this.state.config.budgets.maxToolRounds)
           throw new Error('tool_round_limit');
-        for (const call of result.toolCalls) {
-          if (++toolCount > 6) throw new Error('tool_call_limit');
+        if (toolCount + result.toolCalls.length > 6)
+          throw new Error('tool_call_limit');
+        // Validate the entire batch before any effect; a malformed later call cannot follow an executed first call.
+        const batch = result.toolCalls.map((call) => {
           if (toolCallIds.has(call.id)) throw new Error('duplicate_tool_call');
           toolCallIds.add(call.id);
           const tool = available.find((t) => t.name === call.name);
           if (!tool) throw new Error('tool_not_allowed');
-          const input = tool.schema.parse(JSON.parse(call.arguments));
+          const input = tool.schema.parse(toolArguments(call.arguments));
+          return { call, tool, input };
+        });
+        toolCount += batch.length;
+        const approved: ((typeof batch)[number] & {
+          toolScope: ToolExecutionScope;
+        })[] = [];
+        for (const item of batch) {
+          const { call, tool, input } = item;
           // Recheck authoritative configuration at execution, not just at advertisement.
           signal.throwIfAborted();
           if (
@@ -588,6 +617,14 @@ export class ConversationEngine {
             !(await this.hooks.run('tool.pre', toolSubject, scope)).allow
           )
             throw new Error('tool_denied');
+          approved.push({ ...item, toolScope });
+        }
+        for (const { call, tool, input, toolScope } of approved) {
+          if (
+            !availableTools(this.state, this.tools, this.safety).includes(tool)
+          )
+            throw new Error('tool_not_allowed');
+
           signal.throwIfAborted();
           const resultBudget = Math.min(
             limits.toolResultChars,
@@ -595,7 +632,7 @@ export class ConversationEngine {
               (limits.maxPromptChars -
                 JSON.stringify({
                   messages: chat,
-                  tools: available.map((t) => t.definition),
+                  tools: toolDefinitions,
                 }).length -
                 2048) /
                 2,
@@ -619,7 +656,9 @@ export class ConversationEngine {
           )
             throw new Error('tool_output_denied');
           // Only screened evidence visible to the next model round reaches later tools.
-          const evidence = JSON.parse(serialized);
+          const evidence = z
+            .record(z.string(), z.unknown())
+            .parse(strictJson(serialized));
           toolResults.push({
             name: tool.name,
             result: evidence.result ?? null,
@@ -633,7 +672,7 @@ export class ConversationEngine {
           });
         }
       }
-      let draft = draftSchema.parse(JSON.parse(output));
+      let draft = draftSchema.parse(strictJson(output));
       if (draft.action === 'silence')
         return await finish('silent', 'generator_declined');
       if (
@@ -661,7 +700,7 @@ export class ConversationEngine {
           [],
           scope,
         );
-        draft = draftSchema.parse(JSON.parse(rewrite.content));
+        draft = draftSchema.parse(strictJson(rewrite.content));
         verdict = await this.safety.check('output.post', draft, scope);
         if (draft.action === 'silence')
           return await finish('silent', 'rewrite_declined');
@@ -686,10 +725,19 @@ export class ConversationEngine {
       run.assetId = draft.assetId;
       await stage('send.pre');
       signal.throwIfAborted();
-      const latest = await this.state.db.get<Workspace>(`workspace:${ws.id}`),
-        latestTrigger = await this.state.db.get<Message>(
+      const outboxKey = `send:${ws.id}:${trigger.id}:${trigger.revision}${proposal ? ':job:' + (operationId ?? hash(proposal).slice(0, 12)) : ''}`;
+      const [latestEntry, latestTriggerEntry, existingOutbox] =
+        await this.state.getMany<unknown>([
+          `workspace:${ws.id}`,
           `message:${ws.id}:${trigger.id}`,
-        );
+          outboxKey,
+        ]);
+      const latest = latestEntry as
+          | import('../../contracts/src/index.js').RecordEntry<Workspace>
+          | undefined,
+        latestTrigger = latestTriggerEntry as
+          | import('../../contracts/src/index.js').RecordEntry<Message>
+          | undefined;
       if (
         !latest ||
         latest.value.paused ||
@@ -715,9 +763,7 @@ export class ConversationEngine {
       }
       const adapter = this.protocols.get(ws.connectionId);
       if (!adapter) throw new Error('protocol_unavailable');
-      const outboxKey = `send:${ws.id}:${trigger.id}:${trigger.revision}${proposal ? ':job:' + (operationId ?? hash(proposal).slice(0, 12)) : ''}`;
-      if (await this.state.db.get(outboxKey))
-        return await finish('cancelled', 'already_reserved');
+      if (existingOutbox) return await finish('cancelled', 'already_reserved');
       const action = {
         key: outboxKey,
         workspace: ws,
@@ -757,7 +803,6 @@ export class ConversationEngine {
         ],
       );
       const delivery = await adapter.send(action, signal);
-      const outbox = await this.state.db.get(outboxKey);
       if (delivery.status !== 'sent')
         await this.state.db.commit([
           {
@@ -765,7 +810,7 @@ export class ConversationEngine {
             kind: 'send',
             scope: ws.id,
             value: { action, status: delivery.status, delivery, runId: run.id },
-            expected: outbox!.revision,
+            expected: 1,
           },
         ]);
       if (delivery.status === 'sent') {
@@ -788,9 +833,10 @@ export class ConversationEngine {
           protocol: undefined,
         });
         for (let attempt = 0; attempt < 4; attempt++) {
-          const current = await this.state.db.get<Workspace>(
-            `workspace:${ws.id}`,
-          );
+          const current =
+            attempt === 0
+              ? latest
+              : await this.state.db.get<Workspace>(`workspace:${ws.id}`);
           try {
             await this.state.db.commit([
               {
@@ -803,7 +849,7 @@ export class ConversationEngine {
                   delivery,
                   runId: run.id,
                 },
-                expected: outbox!.revision,
+                expected: 1,
               },
               {
                 key: `message:${ws.id}:${botMessage.id}`,

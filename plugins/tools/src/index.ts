@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { unicodePrefix } from '../../../packages/contracts/src/json.js';
 import { lookup } from 'node:dns/promises';
 import { isIP, BlockList } from 'node:net';
 import type { ToolPlugin } from '../../../packages/contracts/src/index.js';
@@ -226,7 +227,9 @@ export function searchResultUrls(value: unknown) {
 }
 
 function clip(text: string, limit: number) {
-  return text.length <= limit ? text : text.slice(0, limit) + '…[truncated]';
+  return text.length <= limit
+    ? text
+    : unicodePrefix(text, limit) + '…[truncated]';
 }
 
 export function projectSearchResult(value: unknown, maxChars: number): unknown {

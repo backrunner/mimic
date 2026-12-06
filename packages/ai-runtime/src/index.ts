@@ -10,6 +10,13 @@ import type {
   ModelProvider,
 } from '../../contracts/src/index.js';
 import { State, uid, errorCode } from '../../core/src/state.js';
+import { strictJson, strictJsonBytes } from '../../contracts/src/json.js';
+import {
+  assertQuestions,
+  assertTranscript,
+  checkedAnswers,
+  checkedGeneration,
+} from '../../contracts/src/ai-boundary.js';
 const object = z.record(z.string(), z.unknown());
 const number = z.number().finite().nonnegative();
 export async function limitedJson(
@@ -28,7 +35,7 @@ export async function limitedJson(
       if (size > maxBytes) throw new Error('response_too_large');
       chunks.push(value);
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    return strictJsonBytes(Buffer.concat(chunks), maxBytes);
   } finally {
     await reader.cancel().catch(() => {});
   }
@@ -82,8 +89,10 @@ export class AIRuntime {
       const day = new Date().toISOString().slice(0, 10),
         dayKey = `budget:day:${day}`,
         runKey = `budget:run:${scope.runId}`;
-      const dayRow = await this.state.db.get<number>(dayKey),
-        runRow = await this.state.db.get<number>(runKey);
+      const [dayRow, runRow] = await this.state.getMany<number>([
+        dayKey,
+        runKey,
+      ]);
       if (
         (dayRow?.value ?? 0) >= config.budgets.dailyCalls ||
         (runRow?.value ?? 0) >= config.budgets.runCalls
@@ -162,6 +171,27 @@ export class AIRuntime {
         base.endsWith('/v1') && spec.path.startsWith('/v1/')
           ? spec.path.slice(3)
           : spec.path;
+      const body = JSON.stringify(spec.body);
+      usage.requestChars = body.length;
+      if (['text', 'decision', 'embedding', 'rerank'].includes(operation)) {
+        const provider = this.#providers.get(connection.provider)!;
+        const tokens =
+          provider.tokenizer?.countInput(
+            { model: route.model, protocol: connection.protocol },
+            spec,
+          ) ?? Buffer.byteLength(body, 'utf8');
+        if (!Number.isSafeInteger(tokens) || tokens < 0)
+          throw new Error('invalid_token_count');
+        usage.inputTokenEstimate = tokens;
+        usage.inputTokenEstimateMethod = provider.tokenizer
+          ? 'provider_tokenizer'
+          : 'utf8_bytes';
+        if (
+          tokens >
+          (route.maxInputTokens ?? this.state.config.context.maxInputTokens)
+        )
+          throw new Error('input_token_budget_exceeded');
+      }
       const key = await this.state.secret(connection.secretRef);
       scope.signal.throwIfAborted();
       configSignal.throwIfAborted();
@@ -171,8 +201,6 @@ export class AIRuntime {
       )
         throw new Error('credential_missing');
       dispatched = true;
-      const body = JSON.stringify(spec.body);
-      usage.requestChars = body.length;
       const response = await this.fetcher(base + path, {
         method: 'POST',
         headers: {
@@ -247,14 +275,13 @@ export class AIRuntime {
       throw e;
     } finally {
       usage.durationMs = Date.now() - usage.at;
-      const record = await this.state.db.get(`usage:${usage.id}`);
       await this.state.db.commit([
         {
           key: `usage:${usage.id}`,
           kind: 'usage',
           scope: scope.workspaceId,
           value: usage,
-          expected: record?.revision ?? null,
+          expected: 1,
         },
       ]);
     }
@@ -266,8 +293,7 @@ export class AIRuntime {
     questions: Question[],
     scope: Scope,
   ): Promise<Answers> {
-    if (new Set(questions.map((q) => q.name)).size !== questions.length)
-      throw new Error('duplicate_question');
+    assertQuestions(questions);
     const { provider, options } = this.provider(role);
     if (!provider.decision) throw new Error('decision_unsupported');
     const data = await this.request(
@@ -276,13 +302,17 @@ export class AIRuntime {
       () => provider.decision!.encode(options, state, questions),
       scope,
     );
-    return provider.decision.decode(data, questions, options);
+    return checkedAnswers(
+      provider.decision.decode(data, questions, options),
+      questions,
+    );
   }
   async generate(
     messages: ChatMessage[],
     tools: ToolDefinition[],
     scope: Scope,
   ): Promise<Generation> {
+    assertTranscript(messages, tools);
     if (
       JSON.stringify({ messages, tools }).length >
       this.state.config.context.maxPromptChars
@@ -296,7 +326,7 @@ export class AIRuntime {
       () => provider.text!.encode(options, messages, tools),
       scope,
     );
-    return provider.text.decode(data);
+    return checkedGeneration(provider.text.decode(data), tools);
   }
   async web(operation: 'search' | 'fetch', input: unknown, scope: Scope) {
     const { provider } = this.provider('web-search');
@@ -316,6 +346,7 @@ export class AIRuntime {
     usageId: string,
   ) {
     const { provider, options } = this.provider(role);
+    if (operation === 'text') assertTranscript(input.messages, [], 1000000);
     const data = await this.request(
       role,
       operation,
@@ -366,6 +397,13 @@ export class AIRuntime {
         version: 1,
         results: provider.rerank!.decode(data, input.documents),
       };
+    if (operation === 'text') {
+      if (!provider.text) throw new Error('text_unsupported');
+      const output = checkedGeneration(provider.text.decode(data), []);
+      const parsed = strictJson(output.content);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object')
+        throw new Error('memory_json_object_required');
+    }
     return data;
   }
 }

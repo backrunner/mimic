@@ -7,6 +7,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
+import { strictJsonBytes } from '../../../packages/contracts/src/json.js';
 import { SqliteStorage } from '../../../plugins/storage-sqlite/src/index.js';
 import {
   State,
@@ -130,7 +131,7 @@ export async function createApp(
     const broker = createServer(async (req, res) => {
       try {
         await memoryBroker.handle(req, res, async () =>
-          JSON.parse((await body(req, 2 * 1024 * 1024)).toString()),
+          strictJsonBytes(await body(req, 2 * 1024 * 1024)),
         );
       } catch {
         if (!res.headersSent) send(res, 500, { error: 'broker_failed' });
@@ -299,10 +300,13 @@ export async function createApp(
         );
         if (!Number.isInteger(limit) || limit < 1)
           throw new Error('invalid_limit');
-        const data =
+        const payload =
           req.method === 'POST' || req.method === 'PUT'
-            ? JSON.parse((await body(req, 2 * 1024 * 1024)).toString() || '{}')
-            : {};
+            ? await body(req, 2 * 1024 * 1024)
+            : undefined;
+        const data = payload?.length
+          ? z.record(z.string(), z.any()).parse(strictJsonBytes(payload))
+          : {};
         const pluginConfig = url.pathname.match(
           /^\/api\/plugins\/([a-z][a-z0-9-]*)\/config\/([a-zA-Z0-9_.-]{1,100})$/,
         );
@@ -879,7 +883,7 @@ export async function createApp(
         const secret = await state.secret(state.config.qq.secretRef);
         if (req.headers['x-bot-appid'] !== state.config.qq.appId)
           return send(res, 401, { error: 'invalid_app' });
-        const input = JSON.parse(raw.toString());
+        const input = z.record(z.string(), z.any()).parse(strictJsonBytes(raw));
         if (input.op === 13) {
           const d = z
             .object({

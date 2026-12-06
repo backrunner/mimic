@@ -106,7 +106,11 @@ export function createDecisionSafetyPlugin(): MimicPlugin {
       trust: 'builtin',
     },
     setup(registrar) {
-      registrar.safety({ id: 'safety-decisions', check });
+      registrar.safety({
+        id: 'safety-decisions',
+        policyVersion: 'token-structure-v1',
+        check,
+      });
     },
   };
 }

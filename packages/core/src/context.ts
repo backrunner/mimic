@@ -24,17 +24,23 @@ export async function screenedContext(
   );
   // Safety sees full source text, even where the conversational view is clipped.
   // Bound that workload too, while always reserving the current message first.
+  const subjects = new Map(
+    selected.map((message) => [
+      message.id,
+      {
+        ...conversationMessage(message),
+        text: message.text,
+        quote: message.quote,
+      },
+    ]),
+  );
   let screeningChars = 32000;
   const included = new Set<string>();
   for (const message of [
     ...selected.filter((m) => m.id === trigger.id),
     ...selected.toReversed().filter((m) => m.id !== trigger.id),
   ]) {
-    const size = JSON.stringify({
-      ...conversationMessage(message),
-      text: message.text,
-      quote: message.quote,
-    }).length;
+    const size = JSON.stringify(subjects.get(message.id)).length;
     if (size > screeningChars) {
       if (message.id === trigger.id) throw new Error('input_budget_exceeded');
       continue;
@@ -46,15 +52,11 @@ export async function screenedContext(
   const signatures = new Map(
     candidates.map((m) => [
       m.id,
-      hash(['context-v2', m, state.revision, safety.id]),
+      hash(['context-v3', m, state.revision, safety.id, safety.policyVersion]),
     ]),
   );
-  const policyRows = await Promise.all(
-    candidates.map((m) =>
-      state.db.get<{ signature: string; allow: boolean }>(
-        `message-policy:${scope.workspaceId}:${m.id}`,
-      ),
-    ),
+  const policyRows = await state.getMany<{ signature: string; allow: boolean }>(
+    candidates.map((m) => `message-policy:${scope.workspaceId}:${m.id}`),
   );
   const policies = new Map(
     policyRows.filter((r) => r !== undefined).map((r) => [r.key, r]),
@@ -80,12 +82,13 @@ export async function screenedContext(
       }),
     );
     for (const m of messages) {
-      policies.set(`message-policy:${scope.workspaceId}:${m.id}`, {
-        key: '',
-        kind: '',
-        scope: '',
+      const key = `message-policy:${scope.workspaceId}:${m.id}`;
+      policies.set(key, {
+        key,
+        kind: 'message-policy',
+        scope: scope.workspaceId,
         at: Date.now(),
-        revision: 0,
+        revision: (policies.get(key)?.revision ?? 0) + 1,
         value: { signature: signatures.get(m.id)!, allow },
       });
     }
@@ -96,11 +99,7 @@ export async function screenedContext(
   if (known(current) === undefined) {
     const verdict = await safety.check(
       'input.pre',
-      {
-        ...conversationMessage(current),
-        text: current.text,
-        quote: current.quote,
-      },
+      subjects.get(current.id),
       scope,
     );
     if (verdict.reason === 'safety_unavailable')
@@ -113,11 +112,7 @@ export async function screenedContext(
   if (pending.length) {
     const verdict = await safety.check(
       'input.history',
-      pending.map((m) => ({
-        ...conversationMessage(m),
-        text: m.text,
-        quote: m.quote,
-      })),
+      pending.map((m) => subjects.get(m.id)),
       scope,
     );
     if (verdict.reason === 'safety_unavailable')
@@ -143,7 +138,11 @@ export async function screenedContext(
 }
 
 export async function invalidateDerived(state: State, workspaceId: string) {
-  for (const kind of ['group-profile', 'topic', 'frame'])
-    for (const row of await state.db.list(kind, workspaceId, 1000))
-      await state.db.delete(row.key, row.revision);
+  const groups = await Promise.all(
+    ['group-profile', 'topic', 'frame'].map((kind) =>
+      state.db.list(kind, workspaceId, 1000),
+    ),
+  );
+  for (const rows of groups)
+    for (const row of rows) await state.db.delete(row.key, row.revision);
 }

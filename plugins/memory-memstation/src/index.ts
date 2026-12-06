@@ -50,11 +50,26 @@ export function memoryItem(raw: unknown, workspace: string): MemoryItem {
 /** Stateless transport: receives settings/secrets, never a storage handle. */
 export class MemStationTransport implements MemoryTransport {
   readonly id = 'memstation';
+  #probeCache = new Map<
+    string,
+    { result: Record<string, any>; expiresAt: number }
+  >();
   constructor(
     readonly config: () => MemoryConfig,
     readonly secret: (ref: string) => Promise<string>,
     readonly fetcher: typeof fetch = fetch,
   ) {}
+  #probeKey(scope: MemoryOperationScope) {
+    const c = this.config(),
+      b = scope.binding;
+    return [
+      c.baseUrl,
+      c.secretRef,
+      b.remoteWorkspaceId,
+      b.partitionId,
+      b.audienceActorIds.join(','),
+    ].join('|');
+  }
   async call(
     path: string,
     method: string,
@@ -91,12 +106,20 @@ export class MemStationTransport implements MemoryTransport {
       ]),
     });
     if (!response.ok) {
+      this.#probeCache.delete(this.#probeKey(scope));
       await response.body?.cancel();
       throw new Error(`memory_http_${response.status}`);
     }
     return z.record(z.string(), z.any()).parse(await limitedJson(response));
   }
-  async probe(scope: MemoryOperationScope) {
+  async probe(scope: MemoryOperationScope, options: { cached?: boolean } = {}) {
+    scope.signal.throwIfAborted();
+    const cacheKey = this.#probeKey(scope);
+    if (options.cached) {
+      const hit = this.#probeCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) return hit.result;
+      if (hit) this.#probeCache.delete(cacheKey);
+    }
     const result = await this.call(
       '/api/v1/capabilities',
       'GET',
@@ -119,6 +142,9 @@ export class MemStationTransport implements MemoryTransport {
       throw new Error('memory_broker_required');
     if (scope.binding.partitionId && !result.capabilities.private_audience)
       throw new Error('memory_private_unsupported');
+    if (this.#probeCache.size >= 64)
+      this.#probeCache.delete(this.#probeCache.keys().next().value!);
+    this.#probeCache.set(cacheKey, { result, expiresAt: Date.now() + 30000 });
     return result;
   }
   async encode(
@@ -127,7 +153,7 @@ export class MemStationTransport implements MemoryTransport {
     deliveryReceipt: string | undefined,
     ctx: MemoryOperationScope,
   ) {
-    const probe = await this.probe(ctx),
+    const probe = await this.probe(ctx, { cached: true }),
       binding = ctx.binding;
     if (
       !probe.capabilities?.independent_ingestion ||

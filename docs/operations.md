@@ -42,8 +42,13 @@ cron/随机任务的 nextAt、抽样结果、occurrence 与租约落盘，错过
   "memoryItems": 3,
   "memoryChars": 1800,
   "toolResultChars": 4000,
-  "maxPromptChars": 24000
+  "maxPromptChars": 24000,
+  "maxInputTokens": 32000
 }
 ```
 
 优先保持人格简短、记忆条目完整、引用清晰。`prompt_budget_exceeded` 表示生成请求超过总限额；`context_trigger_too_large` / `input_budget_exceeded` 表示当前消息无法在上下文或完整输入审查预算内处理。缩短长消息或冗长人格，不通过关闭安全审查来减少开销。
+
+文本、决策、embedding 和 rerank 在出站前还检查输入预算。模型插件可提供 `tokenizer.countInput(options, request)`，计数对象是最终编码请求，须覆盖该模型的聊天模板和工具定义。未配置 tokenizer 时使用最终请求 JSON 的 UTF-8 字节数作保守输入估计；它不是模型的真实 token 数，也不能证明服务端未知模板的上下文窗口大小。
+
+`routes.<role>.maxInputTokens` 可覆盖默认 32,000 的输入预算，较大的记忆摘要/分析批次应单独配置。`input_token_budget_exceeded` 和非法 tokenizer 计数会在发送前失败。用量里的 `inputTokenEstimate` / `inputTokenEstimateMethod` 标记预算依据；实际 `inputTokens` 继续只采用厂商报告，不能混算。只有模型插件知道对应 tokenizer，不能用一个模型的分词器替代所有提供方。

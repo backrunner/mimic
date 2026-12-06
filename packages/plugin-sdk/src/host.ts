@@ -22,6 +22,7 @@ import {
   validatePluginGraph,
   type PluginServices,
 } from './index.js';
+import { toolName } from '../../contracts/src/ai-boundary.js';
 
 export type ExecutionContext = PluginServices & {
   readonly scope: Readonly<Scope>;
@@ -127,6 +128,9 @@ export async function installPlugins(
       },
       tool(tool) {
         kind('tool');
+        toolName.parse(tool.name);
+        if (tool.name !== tool.definition.function.name)
+          throw new Error('tool_definition_mismatch');
         if (host.engine.tools.some((t) => t.name === tool.name))
           throw new Error('duplicate_tool');
         const toolContext = (
@@ -165,6 +169,7 @@ export async function installPlugins(
         kind('safety');
         host.engine.safety = {
           id: m.id,
+          policyVersion: safety.policyVersion ?? m.version,
           check: async (stage, subject, scope) => {
             if (!enabled())
               return { allow: false, reason: 'safety_plugin_disabled' };

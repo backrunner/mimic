@@ -95,6 +95,8 @@ export interface Usage {
   units?: number;
   durationMs: number;
   requestChars?: number;
+  inputTokenEstimate?: number;
+  inputTokenEstimateMethod?: 'provider_tokenizer' | 'utf8_bytes';
   at: number;
   error?: string;
   providerRequestId?: string;
@@ -280,7 +282,10 @@ export interface MemoryTransport {
     deliveryReceipt: string | undefined,
     scope: MemoryOperationScope,
   ): Promise<Record<string, unknown>>;
-  probe(scope: MemoryOperationScope): Promise<Record<string, any>>;
+  probe(
+    scope: MemoryOperationScope,
+    options?: { cached?: boolean },
+  ): Promise<Record<string, any>>;
   observe(
     batch: Record<string, unknown>,
     key: string,
@@ -382,6 +387,7 @@ export interface Write {
 }
 export interface StorageProvider {
   get<T>(key: string): Promise<RecordEntry<T> | undefined>;
+  getMany?<T>(keys: string[]): Promise<(RecordEntry<T> | undefined)[]>;
   scan<T>(
     kind: string,
     after?: string,
@@ -414,7 +420,11 @@ export const connectionSchema = z
   })
   .strict();
 export const routeSchema = z
-  .object({ connectionId: id, model: z.string().min(1).max(160) })
+  .object({
+    connectionId: id,
+    model: z.string().min(1).max(160),
+    maxInputTokens: z.number().int().min(64).max(2000000).optional(),
+  })
   .strict();
 export const scheduleSchema = z
   .object({
@@ -469,6 +479,7 @@ export const configSchema = z
         memoryChars: z.number().int().min(200).max(6000).default(1800),
         toolResultChars: z.number().int().min(500).max(8000).default(4000),
         maxPromptChars: z.number().int().min(12000).max(48000).default(24000),
+        maxInputTokens: z.number().int().min(1000).max(128000).default(32000),
       })
       .default(() => ({
         historyMessages: 16,
@@ -479,6 +490,7 @@ export const configSchema = z
         memoryChars: 1800,
         toolResultChars: 4000,
         maxPromptChars: 24000,
+        maxInputTokens: 32000,
       })),
     safety: z
       .object({
@@ -568,6 +580,10 @@ export interface ProviderRequest {
 export interface ModelProvider {
   id: string;
   credentialsOptional?: boolean;
+  /** Counts the final encoded request, including this model's chat template and tool schema. */
+  tokenizer?: {
+    countInput(options: ModelOptions, request: ProviderRequest): number;
+  };
   decision?: {
     encode(
       options: ModelOptions,
@@ -613,6 +629,7 @@ export interface ModelProvider {
 }
 export interface SafetyProvider {
   id: string;
+  policyVersion?: string;
   check(
     stage: string,
     subject: unknown,

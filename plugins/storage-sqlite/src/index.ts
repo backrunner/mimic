@@ -46,6 +46,11 @@ export class SqliteStorage implements StorageProvider {
   get<T>(key: string) {
     return this.#call<RecordEntry<T> | undefined>('get', key);
   }
+  getMany<T>(keys: string[]) {
+    if (!keys.length)
+      return Promise.resolve<(RecordEntry<T> | undefined)[]>([]);
+    return this.#call<(RecordEntry<T> | undefined)[]>('getMany', keys);
+  }
   scan<T>(kind: string, after = '', limit = 200) {
     return this.#call<RecordEntry<T>[]>('scan', kind, after, limit);
   }

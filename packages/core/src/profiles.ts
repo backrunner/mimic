@@ -42,10 +42,8 @@ export async function refreshProfile(
     if (force) throw new Error('insufficient_profile_samples');
     return;
   }
-  const sources = await Promise.all(
-    samples.map((m) =>
-      state.db.get<Message>(`message:${scope.workspaceId}:${m.id}`),
-    ),
+  const sources = await state.getMany<Message>(
+    samples.map((m) => `message:${scope.workspaceId}:${m.id}`),
   );
   if (
     sources.some(

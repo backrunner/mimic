@@ -1,4 +1,10 @@
-import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import {
+  createPrivateKey,
+  createPublicKey,
+  sign,
+  verify,
+  type KeyObject,
+} from 'node:crypto';
 import { z } from 'zod';
 import type {
   Message,
@@ -8,11 +14,14 @@ import type {
 } from '../../../packages/contracts/src/index.js';
 import { State, hash } from '../../../packages/core/src/state.js';
 import { limitedJson } from '../../../packages/ai-runtime/src/index.js';
-function privateKey(secret: string) {
+const keyCache = new Map<string, { priv: KeyObject; pub: KeyObject }>();
+function keyPair(secret: string) {
   if (!secret) throw new Error('qq_secret_missing');
+  const cached = keyCache.get(secret);
+  if (cached) return cached;
   let seed = secret;
   while (Buffer.byteLength(seed) < 32) seed += secret;
-  return createPrivateKey({
+  const priv = createPrivateKey({
     key: Buffer.concat([
       Buffer.from('302e020100300506032b657004220420', 'hex'),
       Buffer.from(seed).subarray(0, 32),
@@ -20,6 +29,10 @@ function privateKey(secret: string) {
     format: 'der',
     type: 'pkcs8',
   });
+  const pair = { priv, pub: createPublicKey(priv) };
+  if (keyCache.size >= 8) keyCache.delete(keyCache.keys().next().value!);
+  keyCache.set(secret, pair);
+  return pair;
 }
 export function verifyQQ(
   secret: string,
@@ -37,7 +50,7 @@ export function verifyQQ(
   return verify(
     null,
     Buffer.concat([Buffer.from(timestamp), body]),
-    createPublicKey(privateKey(secret)),
+    keyPair(secret).pub,
     Buffer.from(signature, 'hex'),
   );
 }
@@ -47,7 +60,7 @@ export function qqChallenge(secret: string, plain: string, timestamp: string) {
     signature: sign(
       null,
       Buffer.from(timestamp + plain),
-      privateKey(secret),
+      keyPair(secret).priv,
     ).toString('hex'),
   };
 }
