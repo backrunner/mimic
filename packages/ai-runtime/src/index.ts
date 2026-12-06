@@ -404,7 +404,9 @@ export class AIRuntime {
         }
         if (typeof result.model === 'string') usage.model = result.model;
         if (
-          (operation === 'text' || operation === 'decision') &&
+          (operation === 'text' ||
+            operation === 'decision' ||
+            operation === 'vision') &&
           usage.outputTokens === undefined
         )
           usage.status = 'unknown';
@@ -543,6 +545,23 @@ export class AIRuntime {
         scope,
         { targetIndex },
       );
+    });
+  }
+  async describeImage(
+    input: { mime: string; dataBase64: string; prompt: string },
+    scope: Scope,
+  ): Promise<string> {
+    return this.#withFallback('vision', scope, async (targetIndex) => {
+      const { provider, options } = this.provider('vision', targetIndex);
+      if (!provider.vision) throw new Error('vision_unsupported');
+      const data = await this.request(
+        'vision',
+        'vision',
+        () => provider.vision!.encode(options, input),
+        scope,
+        { targetIndex },
+      );
+      return z.string().max(4000).parse(provider.vision.decode(data));
     });
   }
   async memoryCall(

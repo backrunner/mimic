@@ -92,6 +92,7 @@
     ['participation', '参与判断'],
     ['atmosphere', '群风格'],
     ['safety', '安全判断'],
+    ['vision', '图像理解'],
     ['web-search', '网页搜索'],
     ['memory.summary', '记忆摘要'],
     ['memory.analysis', '记忆分析'],

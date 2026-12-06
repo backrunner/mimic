@@ -20,6 +20,8 @@ import {
   type SafetyProvider,
   type Write,
   type MemoryItem,
+  type MediaParser,
+  type ParsedMedia,
   type ToolExecutionScope,
   type RecordEntry,
 } from '../../contracts/src/index.js';
@@ -152,6 +154,7 @@ export class ConversationEngine {
       prepare(message: Message, deliveryReceipt?: string): Write[];
       validate(items: MemoryItem[], scope: Scope): Promise<boolean>;
     },
+    readonly mediaParsers: MediaParser[] = [],
   ) {}
   async ingest(
     input: unknown,
@@ -776,6 +779,47 @@ export class ConversationEngine {
           memories = selectedMemory;
         else await stage('memory.omitted', verdict.reason);
       }
+      let parsedMedia: ParsedMedia[] = [];
+      if (
+        trigger.attachments.length &&
+        this.state.config.media.enabled &&
+        this.mediaParsers.length
+      ) {
+        const targets = trigger.attachments.slice(
+          0,
+          this.state.config.media.maxAttachmentsPerMessage,
+        );
+        const settled = await Promise.allSettled(
+          targets.map(async (att) => {
+            const parser = this.mediaParsers.find(
+              (p) =>
+                (!p.pluginId ||
+                  !this.state.config.disabledPlugins.includes(p.pluginId)) &&
+                p.supports(att),
+            );
+            return parser ? parser.parse(att, scope) : null;
+          }),
+        );
+        const candidates = settled
+          .filter(
+            (r): r is PromiseFulfilledResult<ParsedMedia | null> =>
+              r.status === 'fulfilled' && r.value !== null,
+          )
+          .map((r) => r.value!);
+        if (candidates.length) {
+          const mediaVerdict = await this.safety.check(
+            'media.parsed',
+            candidates,
+            scope,
+          );
+          if (
+            mediaVerdict.allow &&
+            mediaVerdict.reason !== 'safety_unavailable'
+          )
+            parsedMedia = candidates;
+          else await stage('media.omitted', mediaVerdict.reason);
+        }
+      }
       const contextMessages = messages.map((m) => projectedMessages.get(m.id)!);
       const contextMemory = memories.map(memoryEvidence);
       const otherTopics = topics
@@ -794,6 +838,7 @@ export class ConversationEngine {
         ...(proposal ? { proposal } : {}),
         tone: plan.tone,
         ...(otherTopics.length ? { otherTopics } : {}),
+        ...(parsedMedia.length ? { media: parsedMedia } : {}),
         messages: contextMessages,
         memory: contextMemory,
       };

@@ -10,6 +10,7 @@ import type {
   StorageProvider,
   MemoryProvider,
   MemoryTransport,
+  MediaParser,
   ToolExecutionScope,
   Config,
 } from '../../contracts/src/index.js';
@@ -66,6 +67,7 @@ export interface PluginRegistrar {
     },
   ): void;
   protocol(adapter: ProtocolAdapter): void;
+  media(parser: MediaParser): void;
   behavior(
     id: string,
     handler: (
@@ -253,6 +255,17 @@ export async function installPlugins(
         host.scheduler.register(`${m.id}:${id}`, async (spec, scope) =>
           enabled() ? handler(spec, context(scope)) : null,
         );
+      },
+      media(parser) {
+        if (host.engine.mediaParsers.some((p) => p.id === parser.id))
+          throw new Error('duplicate_media_parser');
+        host.engine.mediaParsers.push({
+          ...parser,
+          pluginId: m.id,
+          supports: (attachment) => enabled() && parser.supports(attachment),
+          parse: async (attachment, scope) =>
+            enabled() ? parser.parse(attachment, scope) : null,
+        });
       },
     });
     installed.add(m.id);

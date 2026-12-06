@@ -186,6 +186,22 @@ export type Delivery =
   | { status: 'sent'; id: string }
   | { status: 'failed'; code: string }
   | { status: 'unknown'; code: string };
+export interface MediaAttachment {
+  type: string;
+  url: string;
+  alt?: string;
+}
+export interface ParsedMedia {
+  type: string;
+  summary: string;
+  transcript?: string;
+}
+export interface MediaParser {
+  id: string;
+  pluginId?: string;
+  supports(attachment: MediaAttachment): boolean;
+  parse(attachment: MediaAttachment, scope: Scope): Promise<ParsedMedia | null>;
+}
 export interface SendAction {
   key: string;
   workspace: Workspace;
@@ -622,6 +638,24 @@ export const configSchema = z
         node: false,
         sandboxDriver: 'apple',
       }),
+    media: z
+      .object({
+        enabled: z.boolean().default(false),
+        maxAttachmentsPerMessage: z.number().int().min(1).max(5).default(2),
+        maxBytes: z
+          .number()
+          .int()
+          .min(1024)
+          .max(10 * 1024 * 1024)
+          .default(4 * 1024 * 1024),
+        maxSummaryChars: z.number().int().min(50).max(1000).default(300),
+      })
+      .default({
+        enabled: false,
+        maxAttachmentsPerMessage: 2,
+        maxBytes: 4 * 1024 * 1024,
+        maxSummaryChars: 300,
+      }),
     disabledPlugins: z.array(z.string()).default([]),
     retentionDays: z.number().int().min(1).max(3650).default(30),
   })
@@ -666,6 +700,13 @@ export interface ModelProvider {
   };
   web?: {
     encode(operation: 'search' | 'fetch', input: unknown): ProviderRequest;
+  };
+  vision?: {
+    encode(
+      options: ModelOptions,
+      input: { mime: string; dataBase64: string; prompt: string },
+    ): ProviderRequest;
+    decode(data: Record<string, unknown>): string;
   };
   embedding?: {
     encode(

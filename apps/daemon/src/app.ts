@@ -32,6 +32,7 @@ import {
   qqChallenge,
 } from '../../../plugins/protocol-qq/src/index.js';
 import { createTools } from '../../../plugins/tools/src/index.js';
+import { createVisionMediaParser } from '../../../plugins/media-vision/src/index.js';
 import { builtinModelProviders } from '../../../plugins/models/src/index.js';
 import {
   Scheduler,
@@ -164,6 +165,7 @@ export async function createApp(
         protocols,
         createTools(state, ai),
         options.memory ? undefined : memory,
+        [createVisionMediaParser(state, ai, { fetcher: options.fetcher })],
       ),
       scheduler = new Scheduler(state, engine);
     const lifecycle = new AbortController();

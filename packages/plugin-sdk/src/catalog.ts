@@ -14,6 +14,7 @@ export const catalog: PluginManifest[] = [
   ['storage-sqlite', 'SQLite · Drizzle', 'storage', 'system', []],
   ['memory-memstation', 'MemStation', 'memory', 'memory', ['memory.read']],
   ['tool-web-deepseek', '网页搜索', 'tool', 'web', ['ai.web-search']],
+  ['media-vision', '图像理解', 'tool', 'models', ['ai.vision']],
   ['tool-stickers', '表情素材', 'tool', 'stickers', ['data.read']],
   ['tool-node', 'Node.js 沙箱', 'tool', 'sandbox', []],
   ['safety-decisions', '决策安全层', 'safety', 'safety', ['ai.safety']],
